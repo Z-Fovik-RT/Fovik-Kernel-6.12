@@ -8,7 +8,7 @@ used for release `26w52a`.
 
 The GitHub release contains one flashable AnyKernel3 ZIP:
 
-`6.12.69-android16-6-4k-Fovik-Kernel-popsicle-touch-mm-v2a.zip`
+`6.12.69-android16-6-4k-Fovik-Kernel-popsicle.zip`
 
 - Device: Xiaomi 17 Pro Max `popsicle`
 - Android baseline: `OS4.0.10.0.XPBCNXM`, Android 17
