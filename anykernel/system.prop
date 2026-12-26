@@ -1,0 +1,14 @@
+ro.audio.ullunique=true
+dalvik.vm.isa.arm64.features=runtime
+dalvik.vm.isa.arm64.variant=oryon
+ro.bionic.cpu_variant=oryon
+ro.odm.mm.vibrator.lowPowerMode=false
+persist.sys.xring_extm.enable=true
+persist.sys.umms.v2=true
+persist.sys.umms=false
+persist.sys.umms.launch_time_scale=200
+persist.sys.umms.pressure_window_ms=500
+persist.sys.umms.scheduled_window_ms=500
+persist.sys.umms.selfcheck_interval_ms=200
+sys.haptic.lowPowerMode=false
+sys.haptic.BCLMode=false

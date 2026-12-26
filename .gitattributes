@@ -1,0 +1,11 @@
+* text=auto eol=lf
+
+*.py text eol=lf
+*.sh text eol=lf
+*.prop text eol=lf
+*.md text eol=lf
+*.patch text eol=lf
+
+anykernel/tools/busybox binary
+anykernel/tools/magiskboot binary
+

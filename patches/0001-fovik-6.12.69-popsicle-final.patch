@@ -1,0 +1,3245 @@
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index 7d4566807..331fd37da 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -1145,6 +1145,18 @@ config ARM64_ERRATUM_4311569
+ 
+ 	  If unsure, say Y.
+ 
++config ARM64_ERRATUM_4193714
++	bool "C1-Pro: 4193714: SME DVMSync early acknowledgement"
++	depends on ARM64_SME
++	default y
++	help
++	  Enable workaround for C1-Pro acknowledging the DVMSync before
++	  the SME memory accesses are complete. This will cause TLB
++	  maintenance for processes using SME to also issue an IPI to
++	  the affected CPUs.
++
++	  If unsure, say Y.
++
+ config CAVIUM_ERRATUM_22375
+ 	bool "Cavium erratum 22375, 24313"
+ 	default y
+diff --git a/arch/arm64/include/asm/cpucaps.h b/arch/arm64/include/asm/cpucaps.h
+index f20e6e421..701a45ac1 100644
+--- a/arch/arm64/include/asm/cpucaps.h
++++ b/arch/arm64/include/asm/cpucaps.h
+@@ -60,6 +60,8 @@ cpucap_is_possible(const unsigned int cap)
+ 		return IS_ENABLED(CONFIG_ARM64_WORKAROUND_REPEAT_TLBI);
+ 	case ARM64_WORKAROUND_SPECULATIVE_SSBS:
+ 		return IS_ENABLED(CONFIG_ARM64_ERRATUM_3194386);
++	case ARM64_WORKAROUND_4193714:
++		return IS_ENABLED(CONFIG_ARM64_ERRATUM_4193714);
+ 	case ARM64_MPAM:
+ 		/*
+ 		 * KVM MPAM support doesn't rely on the host kernel supporting MPAM.
+diff --git a/arch/arm64/include/asm/cputype.h b/arch/arm64/include/asm/cputype.h
+index c279a0a9b..d07681e45 100644
+--- a/arch/arm64/include/asm/cputype.h
++++ b/arch/arm64/include/asm/cputype.h
+@@ -97,6 +97,7 @@
+ #define ARM_CPU_PART_NEOVERSE_V3	0xD84
+ #define ARM_CPU_PART_CORTEX_X925	0xD85
+ #define ARM_CPU_PART_CORTEX_A725	0xD87
++#define ARM_CPU_PART_C1_PRO		0xD8B
+ #define ARM_CPU_PART_NEOVERSE_N3	0xD8E
+ 
+ #define APM_CPU_PART_XGENE		0x000
+@@ -185,6 +186,7 @@
+ #define MIDR_NEOVERSE_V3 MIDR_CPU_MODEL(ARM_CPU_IMP_ARM, ARM_CPU_PART_NEOVERSE_V3)
+ #define MIDR_CORTEX_X925 MIDR_CPU_MODEL(ARM_CPU_IMP_ARM, ARM_CPU_PART_CORTEX_X925)
+ #define MIDR_CORTEX_A725 MIDR_CPU_MODEL(ARM_CPU_IMP_ARM, ARM_CPU_PART_CORTEX_A725)
++#define MIDR_C1_PRO MIDR_CPU_MODEL(ARM_CPU_IMP_ARM, ARM_CPU_PART_C1_PRO)
+ #define MIDR_NEOVERSE_N3 MIDR_CPU_MODEL(ARM_CPU_IMP_ARM, ARM_CPU_PART_NEOVERSE_N3)
+ #define MIDR_THUNDERX	MIDR_CPU_MODEL(ARM_CPU_IMP_CAVIUM, CAVIUM_CPU_PART_THUNDERX)
+ #define MIDR_THUNDERX_81XX MIDR_CPU_MODEL(ARM_CPU_IMP_CAVIUM, CAVIUM_CPU_PART_THUNDERX_81XX)
+diff --git a/arch/arm64/include/asm/fpsimd.h b/arch/arm64/include/asm/fpsimd.h
+index eaf487bfe..d10f93795 100644
+--- a/arch/arm64/include/asm/fpsimd.h
++++ b/arch/arm64/include/asm/fpsimd.h
+@@ -429,6 +429,24 @@ static inline size_t sme_state_size(struct task_struct const *task)
+ 	return __sme_state_size(task_get_sme_vl(task));
+ }
+ 
++void sme_enable_dvmsync(void);
++void sme_set_active(void);
++void sme_clear_active(void);
++
++static inline void sme_enter_from_user_mode(void)
++{
++	if (alternative_has_cap_unlikely(ARM64_WORKAROUND_4193714) &&
++	    test_thread_flag(TIF_SME))
++		sme_clear_active();
++}
++
++static inline void sme_exit_to_user_mode(void)
++{
++	if (alternative_has_cap_unlikely(ARM64_WORKAROUND_4193714) &&
++	    test_thread_flag(TIF_SME))
++		sme_set_active();
++}
++
+ #else
+ 
+ static inline void sme_user_disable(void) { BUILD_BUG(); }
+@@ -457,6 +475,9 @@ static inline size_t sme_state_size(struct task_struct const *task)
+ 	return 0;
+ }
+ 
++static inline void sme_enter_from_user_mode(void) { }
++static inline void sme_exit_to_user_mode(void) { }
++
+ #endif /* ! CONFIG_ARM64_SME */
+ 
+ /* For use by EFI runtime services calls only */
+diff --git a/arch/arm64/include/asm/tlbflush.h b/arch/arm64/include/asm/tlbflush.h
+index 5f12cdc2b..70d59a8a7 100644
+--- a/arch/arm64/include/asm/tlbflush.h
++++ b/arch/arm64/include/asm/tlbflush.h
+@@ -88,6 +88,39 @@ static inline unsigned long get_trans_granule(void)
+ 	}
+ }
+ 
++#ifdef CONFIG_ARM64_ERRATUM_4193714
++
++extern cpumask_t sme_active_cpus;
++
++void sme_do_dvmsync(const struct cpumask *mask);
++
++static inline void sme_dvmsync(struct mm_struct *mm)
++{
++	if (!alternative_has_cap_unlikely(ARM64_WORKAROUND_4193714))
++		return;
++
++	sme_do_dvmsync(mm_cpumask(mm));
++}
++
++static inline void sme_dvmsync_batch(void)
++{
++	if (!alternative_has_cap_unlikely(ARM64_WORKAROUND_4193714))
++		return;
++
++	sme_do_dvmsync(&sme_active_cpus);
++}
++
++#else
++
++static inline void sme_dvmsync(struct mm_struct *mm)
++{
++}
++static inline void sme_dvmsync_batch(void)
++{
++}
++
++#endif /* CONFIG_ARM64_ERRATUM_4193714 */
++
+ /*
+  * Level-based TLBI operations.
+  *
+@@ -279,6 +312,7 @@ static inline void flush_tlb_mm(struct mm_struct *mm)
+ 	__tlbi(aside1is, asid);
+ 	__tlbi_user(aside1is, asid);
+ 	dsb(ish);
++	sme_dvmsync(mm);
+ 	mmu_notifier_arch_invalidate_secondary_tlbs(mm, 0, -1UL);
+ }
+ 
+@@ -306,6 +340,7 @@ static inline void flush_tlb_page(struct vm_area_struct *vma,
+ {
+ 	flush_tlb_page_nosync(vma, uaddr);
+ 	dsb(ish);
++	sme_dvmsync(vma->vm_mm);
+ }
+ 
+ static inline bool arch_tlbbatch_should_defer(struct mm_struct *mm)
+@@ -353,6 +388,7 @@ static inline void arch_flush_tlb_batched_pending(struct mm_struct *mm)
+ static inline void arch_tlbbatch_flush(struct arch_tlbflush_unmap_batch *batch)
+ {
+ 	dsb(ish);
++	sme_dvmsync_batch();
+ }
+ 
+ /*
+@@ -479,6 +515,7 @@ static inline void __flush_tlb_range(struct vm_area_struct *vma,
+ 	__flush_tlb_range_nosync(vma, start, end, stride,
+ 				 last_level, tlb_level);
+ 	dsb(ish);
++	sme_dvmsync(vma->vm_mm);
+ }
+ 
+ static inline void flush_tlb_range(struct vm_area_struct *vma,
+diff --git a/arch/arm64/kernel/cpu_errata.c b/arch/arm64/kernel/cpu_errata.c
+index 1defd1c0f..dc22d9795 100644
+--- a/arch/arm64/kernel/cpu_errata.c
++++ b/arch/arm64/kernel/cpu_errata.c
+@@ -11,6 +11,7 @@
+ #include <asm/cpu.h>
+ #include <asm/cputype.h>
+ #include <asm/cpufeature.h>
++#include <asm/fpsimd.h>
+ #include <asm/kvm_asm.h>
+ #include <asm/smp_plat.h>
+ 
+@@ -484,6 +485,23 @@ static const struct midr_range erratum_spec_ssbs_list[] = {
+ };
+ #endif
+ 
++#ifdef CONFIG_ARM64_ERRATUM_4193714
++static bool has_sme_dvmsync_erratum(const struct arm64_cpu_capabilities *entry,
++				    int scope)
++{
++	if (!id_aa64pfr1_sme(read_sanitised_ftr_reg(SYS_ID_AA64PFR1_EL1)))
++		return false;
++
++	return is_affected_midr_range(entry, scope);
++}
++
++static void cpu_enable_sme_dvmsync(const struct arm64_cpu_capabilities *__unused)
++{
++	if (this_cpu_has_cap(ARM64_WORKAROUND_4193714))
++		sme_enable_dvmsync();
++}
++#endif
++
+ #ifdef CONFIG_AMPERE_ERRATUM_AC03_CPU_38
+ static const struct midr_range erratum_ac03_cpu_38_list[] = {
+ 	MIDR_ALL_VERSIONS(MIDR_AMPERE1),
+@@ -803,6 +821,18 @@ const struct arm64_cpu_capabilities arm64_errata[] = {
+ 		.matches = need_arm_si_l1_workaround_4311569,
+ 	},
+ #endif
++#ifdef CONFIG_ARM64_ERRATUM_4193714
++	{
++		.desc = "C1-Pro SME DVMSync early acknowledgement",
++		.capability = ARM64_WORKAROUND_4193714,
++		.type = ARM64_CPUCAP_LOCAL_CPU_ERRATUM,
++		.matches = has_sme_dvmsync_erratum,
++		.cpu_enable = cpu_enable_sme_dvmsync,
++		/* C1-Pro r0p0 - r1p2 (the latter only when REVIDR_EL1[0]==0) */
++		.midr_range = MIDR_RANGE(MIDR_C1_PRO, 0, 0, 1, 2),
++		MIDR_FIXED(MIDR_CPU_VAR_REV(1, 2), BIT(0)),
++	},
++#endif
+ #ifdef CONFIG_ARM64_WORKAROUND_SPECULATIVE_UNPRIV_LOAD
+ 	{
+ 		.desc = "ARM errata 2966298, 3117295",
+diff --git a/arch/arm64/kernel/entry-common.c b/arch/arm64/kernel/entry-common.c
+index 4d541320e..2e16c9986 100644
+--- a/arch/arm64/kernel/entry-common.c
++++ b/arch/arm64/kernel/entry-common.c
+@@ -19,6 +19,7 @@
+ #include <asm/daifflags.h>
+ #include <asm/esr.h>
+ #include <asm/exception.h>
++#include <asm/fpsimd.h>
+ #include <asm/irq_regs.h>
+ #include <asm/kprobes.h>
+ #include <asm/mmu.h>
+@@ -111,6 +112,7 @@ static __always_inline void __enter_from_user_mode(void)
+ 	user_exit_irqoff();
+ 	trace_hardirqs_off_finish();
+ 	mte_disable_tco_entry(current);
++	sme_enter_from_user_mode();
+ }
+ 
+ static __always_inline void enter_from_user_mode(struct pt_regs *regs)
+@@ -182,6 +184,7 @@ static __always_inline void exit_to_user_mode_prepare(struct pt_regs *regs)
+ 		do_notify_resume(regs, flags);
+ 
+ 	local_daif_mask();
++	sme_exit_to_user_mode();
+ 
+ 	lockdep_sys_exit();
+ }
+diff --git a/arch/arm64/kernel/fpsimd.c b/arch/arm64/kernel/fpsimd.c
+index 5b671a78f..5a1127c30 100644
+--- a/arch/arm64/kernel/fpsimd.c
++++ b/arch/arm64/kernel/fpsimd.c
+@@ -11,6 +11,7 @@
+ #include <linux/bottom_half.h>
+ #include <linux/bug.h>
+ #include <linux/cache.h>
++#include <linux/cpumask.h>
+ #include <linux/compat.h>
+ #include <linux/compiler.h>
+ #include <linux/cpu.h>
+@@ -27,6 +28,7 @@
+ #include <linux/sched/signal.h>
+ #include <linux/sched/task_stack.h>
+ #include <linux/signal.h>
++#include <linux/smp.h>
+ #include <linux/slab.h>
+ #include <linux/stddef.h>
+ #include <linux/sysctl.h>
+@@ -1383,6 +1385,87 @@ void do_sve_acc(unsigned long esr, struct pt_regs *regs)
+ 	put_cpu_fpsimd_context();
+ }
+ 
++#ifdef CONFIG_ARM64_ERRATUM_4193714
++
++/*
++ * SME/CME erratum handling.
++ */
++static cpumask_t sme_dvmsync_cpus;
++cpumask_t sme_active_cpus;
++
++/*
++ * These helpers are only called from non-preemptible contexts, so
++ * smp_processor_id() is safe here.
++ */
++void sme_set_active(void)
++{
++	unsigned int cpu = smp_processor_id();
++
++	if (!cpumask_test_cpu(cpu, &sme_dvmsync_cpus))
++		return;
++
++	cpumask_set_cpu(cpu, mm_cpumask(current->mm));
++	cpumask_set_cpu(cpu, &sme_active_cpus);
++
++	/*
++	 * A subsequent (post ERET) SME access may use a stale address
++	 * translation. On C1-Pro, a TLBI+DSB on a different CPU will wait for
++	 * the completion of the cpumask_set_cpu() operations above as they
++	 * appear in program order before the SME access. The post-TLBI+DSB
++	 * read of mm_cpumask() or sme_active_cpus will lead to the IPI being
++	 * issued.
++	 *
++	 * https://lore.kernel.org/r/ablEXwhfKyJW1i7l@J2N7QTR9R3
++	 */
++}
++
++void sme_clear_active(void)
++{
++	unsigned int cpu = smp_processor_id();
++
++	if (!cpumask_test_cpu(cpu, &sme_dvmsync_cpus))
++		return;
++
++	/*
++	 * With SCTLR_EL1.IESB enabled, the SME memory transactions are
++	 * completed on entering EL1.
++	 */
++	cpumask_clear_cpu(cpu, mm_cpumask(current->mm));
++	cpumask_clear_cpu(cpu, &sme_active_cpus);
++}
++
++static void sme_dvmsync_ipi(void *unused)
++{
++	/*
++	 * With SCTLR_EL1.IESB on, taking an exception is sufficient to ensure
++	 * the completion of the SME memory accesses, so no need for an
++	 * explicit DSB.
++	 */
++}
++
++void sme_do_dvmsync(const struct cpumask *mask)
++{
++	/*
++	 * This is called from the TLB maintenance functions after the DSB ISH
++	 * to send the hardware DVMSync message. If this CPU sees the mask as
++	 * empty, the remote CPU executing sme_set_active() would have seen
++	 * the DVMSync and no IPI required.
++	 */
++	if (cpumask_empty(mask))
++		return;
++
++	preempt_disable();
++	smp_call_function_many(mask, sme_dvmsync_ipi, NULL, true);
++	preempt_enable();
++}
++
++void sme_enable_dvmsync(void)
++{
++	cpumask_set_cpu(smp_processor_id(), &sme_dvmsync_cpus);
++}
++
++#endif /* CONFIG_ARM64_ERRATUM_4193714 */
++
+ /*
+  * Trapped SME access
+  *
+diff --git a/arch/arm64/kvm/arm.c b/arch/arm64/kvm/arm.c
+index 564abfd58..4441cb337 100644
+--- a/arch/arm64/kvm/arm.c
++++ b/arch/arm64/kvm/arm.c
+@@ -4,6 +4,7 @@
+  * Author: Christoffer Dall <c.dall@virtualopensystems.com>
+  */
+ 
++#include <linux/arm-smccc.h>
+ #include <linux/bug.h>
+ #include <linux/cpu_pm.h>
+ #include <linux/entry-kvm.h>
+@@ -2549,6 +2550,22 @@ static int init_pkvm_host_sve_state(void)
+ 	return 0;
+ }
+ 
++static int pkvm_check_sme_dvmsync_fw_call(void)
++{
++	struct arm_smccc_res res;
++
++	if (!cpus_have_final_cap(ARM64_WORKAROUND_4193714))
++		return 0;
++
++	arm_smccc_1_1_smc(ARM_SMCCC_CPU_WORKAROUND_4193714, &res);
++	if (res.a0) {
++		kvm_err("pKVM requires firmware support for C1-Pro erratum 4193714\n");
++		return -ENODEV;
++	}
++
++	return 0;
++}
++
+ /*
+  * Finalizes the initialization of hyp mode, once everything else is initialized
+  * and the initialziation process cannot fail.
+@@ -2748,6 +2765,10 @@ static int __init init_hyp_mode(void)
+ 		if (err)
+ 			goto out_err;
+ 
++		err = pkvm_check_sme_dvmsync_fw_call();
++		if (err)
++			goto out_err;
++
+ 		err = kvm_hyp_init_protection();
+ 		if (err) {
+ 			kvm_err("Failed to init hyp memory protection\n");
+diff --git a/arch/arm64/kvm/hyp/nvhe/mem_protect.c b/arch/arm64/kvm/hyp/nvhe/mem_protect.c
+index 62647fc10..5ed522b02 100644
+--- a/arch/arm64/kvm/hyp/nvhe/mem_protect.c
++++ b/arch/arm64/kvm/hyp/nvhe/mem_protect.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/kvm_host.h>
++#include <linux/arm-smccc.h>
+ #include <asm/kvm_emulate.h>
+ #include <asm/kvm_hyp.h>
+ #include <asm/kvm_hypevents.h>
+@@ -46,6 +47,15 @@ static struct kvm_pgtable_pte_ops guest_s2_pte_ops = {
+ 	.pte_is_counted_cb = guest_stage2_pte_is_counted
+ };
+ 
++static void pkvm_sme_dvmsync_fw_call(void)
++{
++	if (alternative_has_cap_unlikely(ARM64_WORKAROUND_4193714)) {
++		struct arm_smccc_res res;
++
++		arm_smccc_1_1_smc(ARM_SMCCC_CPU_WORKAROUND_4193714, &res);
++	}
++}
++
+ static void guest_lock_component(struct pkvm_hyp_vm *vm)
+ {
+ 	hyp_spin_lock(&vm->pgtable_lock);
+@@ -704,7 +714,16 @@ int host_stage2_idmap_locked(phys_addr_t addr, u64 size,
+ 			     enum kvm_pgtable_prot prot,
+ 			     bool update_iommu)
+ {
+-	return host_stage2_try(__host_stage2_idmap, addr, addr + size, prot, update_iommu);
++	int ret = host_stage2_try(__host_stage2_idmap, addr, addr + size, prot,
++			  update_iommu);
++
++	if (ret)
++		return ret;
++
++	if ((prot & KVM_PGTABLE_PROT_RW) != KVM_PGTABLE_PROT_RW)
++		pkvm_sme_dvmsync_fw_call();
++
++	return 0;
+ }
+ 
+ #define KVM_MAX_OWNER_ID               FIELD_MAX(KVM_INVALID_PTE_OWNER_MASK)
+@@ -744,6 +763,11 @@ static int __host_stage2_set_owner_locked(phys_addr_t addr, u64 size, u8 owner_i
+ 	if (ret)
+ 		return ret;
+ 
++	/* FF-A lend without an IOMMU update defers completion to firmware. */
++	if (owner_id != PKVM_ID_HOST &&
++	    (owner_id != PKVM_ID_FFA || update_iommu))
++		pkvm_sme_dvmsync_fw_call();
++
+ 	if (update_iommu) {
+ 		prot = owner_id == PKVM_ID_HOST ? PKVM_HOST_MEM_PROT : 0;
+ 		kvm_iommu_host_stage2_idmap(addr, addr + size, prot);
+diff --git a/arch/arm64/tools/cpucaps b/arch/arm64/tools/cpucaps
+index 4baefc75c..d7400812a 100644
+--- a/arch/arm64/tools/cpucaps
++++ b/arch/arm64/tools/cpucaps
+@@ -108,7 +108,7 @@ WORKAROUND_REPEAT_TLBI
+ WORKAROUND_SPECULATIVE_AT
+ WORKAROUND_SPECULATIVE_SSBS
+ WORKAROUND_SPECULATIVE_UNPRIV_LOAD
+-ANDROID_KABI_RESERVE_01
++WORKAROUND_4193714
+ ANDROID_KABI_RESERVE_02
+ ANDROID_KABI_RESERVE_03
+ ANDROID_KABI_RESERVE_04
+diff --git a/crypto/Kconfig b/crypto/Kconfig
+index 165083d21..e69e32155 100644
+--- a/crypto/Kconfig
++++ b/crypto/Kconfig
+@@ -1231,6 +1231,19 @@ config CRYPTO_LZ4
+ 
+ 	  See https://github.com/lz4/lz4 for further information.
+ 
++config CRYPTO_LZ4P
++	bool "LZ4P compression (ARM64)"
++	depends on ARM64 && KERNEL_MODE_NEON
++	select CRYPTO_ALGAPI
++	select CRYPTO_ACOMP2
++	select LZ4_COMPRESS
++	select LZ4_DECOMPRESS
++	help
++	  Register XRING LZ4P as a separately selectable LZ4-compatible
++	  compression algorithm. Use NEON for 4 KiB pages in eligible task
++	  contexts with a full output buffer. Use the kernel LZ4 encoder
++	  otherwise and its safe decoder for all blocks.
++
+ config CRYPTO_LZ4HC
+ 	tristate "LZ4HC"
+ 	select CRYPTO_ALGAPI
+diff --git a/crypto/Makefile b/crypto/Makefile
+index 3ecfaf515..b51d6c6ab 100644
+--- a/crypto/Makefile
++++ b/crypto/Makefile
+@@ -157,6 +157,7 @@ obj-$(CONFIG_CRYPTO_CRC64_ROCKSOFT) += crc64_rocksoft_generic.o
+ obj-$(CONFIG_CRYPTO_AUTHENC) += authenc.o authencesn.o
+ obj-$(CONFIG_CRYPTO_LZO) += lzo.o lzo-rle.o
+ obj-$(CONFIG_CRYPTO_LZ4) += lz4.o
++obj-$(CONFIG_CRYPTO_LZ4P) += lz4p.o
+ obj-$(CONFIG_CRYPTO_LZ4HC) += lz4hc.o
+ obj-$(CONFIG_CRYPTO_XXHASH) += xxhash_generic.o
+ obj-$(CONFIG_CRYPTO_842) += 842.o
+diff --git a/crypto/lz4p.c b/crypto/lz4p.c
+new file mode 100644
+index 000000000..ae795168c
+--- /dev/null
++++ b/crypto/lz4p.c
+@@ -0,0 +1,170 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Cryptographic API.
++ *
++ * Copyright (c) 2013 Chanho Min <chanho.min@lge.com>
++ */
++
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/crypto.h>
++#include <linux/limits.h>
++#include <linux/vmalloc.h>
++#include <linux/lz4p.h>
++#include <crypto/internal/scompress.h>
++
++struct lz4p_ctx {
++	void *lz4p_comp_mem;
++};
++
++static void *lz4p_alloc_ctx(struct crypto_scomp *tfm)
++{
++	void *ctx;
++
++	ctx = vmalloc(LZ4P_MEM_COMPRESS);
++	if (!ctx)
++		return ERR_PTR(-ENOMEM);
++
++	return ctx;
++}
++
++static int lz4p_init(struct crypto_tfm *tfm)
++{
++	struct lz4p_ctx *ctx = crypto_tfm_ctx(tfm);
++
++	ctx->lz4p_comp_mem = lz4p_alloc_ctx(NULL);
++	if (IS_ERR(ctx->lz4p_comp_mem))
++		return -ENOMEM;
++
++	return 0;
++}
++
++static void lz4p_free_ctx(struct crypto_scomp *tfm, void *ctx)
++{
++	vfree(ctx);
++}
++
++static void lz4p_exit(struct crypto_tfm *tfm)
++{
++	struct lz4p_ctx *ctx = crypto_tfm_ctx(tfm);
++
++	lz4p_free_ctx(NULL, ctx->lz4p_comp_mem);
++}
++
++static int __lz4p_compress_crypto(const u8 *src, unsigned int slen,
++				 u8 *dst, unsigned int *dlen, void *ctx)
++{
++	int out_len;
++
++	if (slen > LZ4_MAX_INPUT_SIZE || *dlen > INT_MAX)
++		return -EINVAL;
++
++	out_len = LZ4P_compress_default(src, dst, slen, *dlen, ctx);
++
++	if (!out_len)
++		return -EINVAL;
++
++	*dlen = out_len;
++	return 0;
++}
++
++static int lz4p_scompress(struct crypto_scomp *tfm, const u8 *src,
++			 unsigned int slen, u8 *dst, unsigned int *dlen,
++			 void *ctx)
++{
++	return __lz4p_compress_crypto(src, slen, dst, dlen, ctx);
++}
++
++static int lz4p_compress_crypto(struct crypto_tfm *tfm, const u8 *src,
++			       unsigned int slen, u8 *dst, unsigned int *dlen)
++{
++	struct lz4p_ctx *ctx = crypto_tfm_ctx(tfm);
++
++	return __lz4p_compress_crypto(src, slen, dst, dlen, ctx->lz4p_comp_mem);
++}
++
++static int __lz4p_decompress_crypto(const u8 *src, unsigned int slen,
++				   u8 *dst, unsigned int *dlen, void *ctx)
++{
++	int out_len;
++
++	if (slen > INT_MAX || *dlen > INT_MAX)
++		return -EINVAL;
++
++	out_len = LZ4_decompress_safe(src, dst, slen, *dlen);
++
++	if (out_len < 0)
++		return -EINVAL;
++
++	*dlen = out_len;
++	return 0;
++}
++
++static int lz4p_sdecompress(struct crypto_scomp *tfm, const u8 *src,
++			   unsigned int slen, u8 *dst, unsigned int *dlen,
++			   void *ctx)
++{
++	return __lz4p_decompress_crypto(src, slen, dst, dlen, NULL);
++}
++
++static int lz4p_decompress_crypto(struct crypto_tfm *tfm, const u8 *src,
++				 unsigned int slen, u8 *dst,
++				 unsigned int *dlen)
++{
++	return __lz4p_decompress_crypto(src, slen, dst, dlen, NULL);
++}
++
++static struct crypto_alg alg_lz4p = {
++	.cra_name		= "lz4p",
++	.cra_driver_name	= "lz4p-arm64",
++	.cra_flags		= CRYPTO_ALG_TYPE_COMPRESS,
++	.cra_ctxsize		= sizeof(struct lz4p_ctx),
++	.cra_module		= THIS_MODULE,
++	.cra_init		= lz4p_init,
++	.cra_exit		= lz4p_exit,
++	.cra_u			= { .compress = {
++	.coa_compress		= lz4p_compress_crypto,
++	.coa_decompress		= lz4p_decompress_crypto } }
++};
++
++static struct scomp_alg scomp = {
++	.alloc_ctx		= lz4p_alloc_ctx,
++	.free_ctx		= lz4p_free_ctx,
++	.compress		= lz4p_scompress,
++	.decompress		= lz4p_sdecompress,
++	.base			= {
++		.cra_name	= "lz4p",
++		.cra_driver_name = "lz4p-scomp",
++		.cra_module	 = THIS_MODULE,
++	}
++};
++
++static int __init lz4p_mod_init(void)
++{
++	int ret;
++
++	ret = crypto_register_alg(&alg_lz4p);
++	if (ret)
++		return ret;
++
++	ret = crypto_register_scomp(&scomp);
++	if (ret) {
++		crypto_unregister_alg(&alg_lz4p);
++		return ret;
++	}
++
++	return ret;
++}
++
++static void __exit lz4p_mod_fini(void)
++{
++	crypto_unregister_alg(&alg_lz4p);
++	crypto_unregister_scomp(&scomp);
++}
++
++subsys_initcall(lz4p_mod_init);
++module_exit(lz4p_mod_fini);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("XRING LZ4P Compression Algorithm");
++MODULE_ALIAS_CRYPTO("lz4p");
+diff --git a/drivers/android/binder/Makefile b/drivers/android/binder/Makefile
+index 03785108a..11a5a31e7 100644
+--- a/drivers/android/binder/Makefile
++++ b/drivers/android/binder/Makefile
+@@ -7,8 +7,12 @@ rust_binder-$(CONFIG_ANDROID_BINDER_IPC_RUST) := \
+ 	rust_binder_main.o	\
+ 	rust_binderfs.o		\
+ 	rust_binder_events.o	\
+-	rust_binder_hooks.o	\
+ 	page_range_helper.o
+ 
+ obj-$(CONFIG_ANDROID_BINDER_IPC_RUST_DUMMY) += rust_binder.o
+ rust_binder-$(CONFIG_ANDROID_BINDER_IPC_RUST_DUMMY) := dummy.o
++
++# Keep the vendor hooks built-in so vendor modules can register independently.
++ifdef CONFIG_ANDROID_BINDER_IPC_RUST
++obj-y += rust_binder_hooks.o
++endif
+diff --git a/drivers/android/binder/node.rs b/drivers/android/binder/node.rs
+index 61f483b6e..fa9e409c1 100644
+--- a/drivers/android/binder/node.rs
++++ b/drivers/android/binder/node.rs
+@@ -185,6 +185,10 @@ struct NodeInner {
+     arc_offset: Arc::<Node>::DATA_OFFSET + offset_of!(DTRWrap<Node>, wrapped),
+     debug_id: offset_of!(Node, debug_id),
+     ptr: offset_of!(Node, ptr),
++    __kabi_reserved_backport0: 0,
++    __kabi_reserved_backport1: 0,
++    __kabi_reserved_backport2: 0,
++    __kabi_reserved_backport3: 0,
+ };
+ 
+ #[pin_data]
+diff --git a/drivers/android/binder/process.rs b/drivers/android/binder/process.rs
+index 628813d8c..f72ceaaf6 100644
+--- a/drivers/android/binder/process.rs
++++ b/drivers/android/binder/process.rs
+@@ -429,6 +429,10 @@ fn new() -> Self {
+ pub(crate) const PROCESS_LAYOUT: rb_process_layout = rb_process_layout {
+     arc_offset: Arc::<Process>::DATA_OFFSET,
+     task: offset_of!(Process, task),
++    __kabi_reserved_backport0: 0,
++    __kabi_reserved_backport1: 0,
++    __kabi_reserved_backport2: 0,
++    __kabi_reserved_backport3: 0,
+ };
+ 
+ /// A process using binder.
+diff --git a/drivers/android/binder/rust_binder.h b/drivers/android/binder/rust_binder.h
+index 742cf348b..6a96e7109 100644
+--- a/drivers/android/binder/rust_binder.h
++++ b/drivers/android/binder/rust_binder.h
+@@ -4,6 +4,7 @@
+ 
+ #include <uapi/linux/android/binder.h>
+ #include <uapi/linux/android/binderfs.h>
++#include <linux/android_kabi.h>
+ 
+ /*
+  * These symbols are exposed by `rust_binderfs.c` and exist here so that Rust
+@@ -33,23 +34,39 @@ struct rb_transaction_layout {
+ 	size_t from_thread;
+ 	size_t to_proc;
+ 	size_t target_node;
++	ANDROID_BACKPORT_RESERVE(0);
++	ANDROID_BACKPORT_RESERVE(1);
++	ANDROID_BACKPORT_RESERVE(2);
++	ANDROID_BACKPORT_RESERVE(3);
+ };
+ 
+ struct rb_thread_layout {
+ 	size_t arc_offset;
+ 	size_t process;
+ 	size_t id;
++	ANDROID_BACKPORT_USE(0, size_t task);
++	ANDROID_BACKPORT_RESERVE(1);
++	ANDROID_BACKPORT_RESERVE(2);
++	ANDROID_BACKPORT_RESERVE(3);
+ };
+ 
+ struct rb_process_layout {
+ 	size_t arc_offset;
+ 	size_t task;
++	ANDROID_BACKPORT_RESERVE(0);
++	ANDROID_BACKPORT_RESERVE(1);
++	ANDROID_BACKPORT_RESERVE(2);
++	ANDROID_BACKPORT_RESERVE(3);
+ };
+ 
+ struct rb_node_layout {
+ 	size_t arc_offset;
+ 	size_t debug_id;
+ 	size_t ptr;
++	ANDROID_BACKPORT_RESERVE(0);
++	ANDROID_BACKPORT_RESERVE(1);
++	ANDROID_BACKPORT_RESERVE(2);
++	ANDROID_BACKPORT_RESERVE(3);
+ };
+ 
+ struct rust_binder_layout {
+@@ -57,9 +74,17 @@ struct rust_binder_layout {
+ 	struct rb_thread_layout th;
+ 	struct rb_process_layout p;
+ 	struct rb_node_layout n;
++	ANDROID_BACKPORT_RESERVE(0);
++	ANDROID_BACKPORT_RESERVE(1);
++	ANDROID_BACKPORT_RESERVE(2);
++	ANDROID_BACKPORT_RESERVE(3);
++	ANDROID_BACKPORT_RESERVE(4);
++	ANDROID_BACKPORT_RESERVE(5);
++	ANDROID_BACKPORT_RESERVE(6);
++	ANDROID_BACKPORT_RESERVE(7);
+ };
+ 
+-extern const struct rust_binder_layout RUST_BINDER_LAYOUT;
++extern struct rust_binder_layout RUST_BINDER_LAYOUT;
+ 
+ static inline size_t rust_binder_transaction_debug_id(rust_binder_transaction t)
+ {
+diff --git a/drivers/android/binder/rust_binder_hooks.c b/drivers/android/binder/rust_binder_hooks.c
+index 4dda768d7..f6247db71 100644
+--- a/drivers/android/binder/rust_binder_hooks.c
++++ b/drivers/android/binder/rust_binder_hooks.c
+@@ -13,7 +13,13 @@
+ #include <trace/hooks/vendor_hooks.h>
+ #include <linux/tracepoint.h>
+ 
+-#include "rust_binder_hooks.h"
++#include <trace/hooks/rust_binder.h>
++
++/*
++ * Used by vendor hooks to access Rust Binder data structures.
++ */
++struct rust_binder_layout RUST_BINDER_LAYOUT = {};
++EXPORT_SYMBOL_GPL(RUST_BINDER_LAYOUT);
+ 
+ /*
+  * Export tracepoints that act as a bare tracehook (ie: have no trace event
+@@ -21,3 +27,11 @@
+  */
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_rust_binder_set_priority);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_rust_binder_restore_priority);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_rust_binder_looper_entry);
++
++/*
++ * Rust Binder itself calls these methods to trigger the vendor hook.
++ */
++EXPORT_SYMBOL_GPL(rust_do_trace_android_vh_rust_binder_set_priority);
++EXPORT_SYMBOL_GPL(rust_do_trace_android_vh_rust_binder_restore_priority);
++EXPORT_SYMBOL_GPL(rust_do_trace_android_vh_rust_binder_looper_entry);
+diff --git a/drivers/android/binder/rust_binder_hooks.h b/drivers/android/binder/rust_binder_hooks.h
+index a62eeeac1..d07d13e85 100644
+--- a/drivers/android/binder/rust_binder_hooks.h
++++ b/drivers/android/binder/rust_binder_hooks.h
+@@ -1,33 +1,3 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+-/*
+- * Copyright (C) 2024 Google, Inc.
+- */
+ 
+-#undef TRACE_SYSTEM
+-#undef TRACE_INCLUDE_FILE
+-#undef TRACE_INCLUDE_PATH
+-#define TRACE_SYSTEM rust_binder
+-#define TRACE_INCLUDE_FILE rust_binder_hooks
+-#define TRACE_INCLUDE_PATH ../drivers/android/binder
+-
+-#if !defined(_RUST_BINDER_HOOK_H) || defined(TRACE_HEADER_MULTI_READ)
+-#define _RUST_BINDER_HOOK_H
+-
+-#include <trace/hooks/vendor_hooks.h>
+-
+-/*
+- * Following tracepoints are not exported in tracefs and provide a
+- * mechanism for vendor modules to hook and extend functionality
+- */
+-
+-DECLARE_HOOK(android_vh_rust_binder_set_priority,
+-	TP_PROTO(rust_binder_transaction t, struct task_struct *task),
+-	TP_ARGS(t, task));
+-DECLARE_HOOK(android_vh_rust_binder_restore_priority,
+-	TP_PROTO(struct task_struct *task),
+-	TP_ARGS(task));
+-
+-#endif /* _RUST_BINDER_HOOK_H */
+-
+-/* This part must be outside protection */
+-#include <trace/define_trace.h>
++#include <trace/hooks/rust_binder.h>
+diff --git a/drivers/android/binder/rust_binder_main.rs b/drivers/android/binder/rust_binder_main.rs
+index 1e205cf9d..33945d3e4 100644
+--- a/drivers/android/binder/rust_binder_main.rs
++++ b/drivers/android/binder/rust_binder_main.rs
+@@ -84,12 +84,19 @@ fn default() -> Self {
+ }
+ 
+ use kernel::bindings::rust_binder_layout;
+-#[no_mangle]
+-static RUST_BINDER_LAYOUT: rust_binder_layout = rust_binder_layout {
++const RUST_BINDER_LAYOUT: rust_binder_layout = rust_binder_layout {
+     t: transaction::TRANSACTION_LAYOUT,
+     th: thread::THREAD_LAYOUT,
+     p: process::PROCESS_LAYOUT,
+     n: node::NODE_LAYOUT,
++    __kabi_reserved_backport0: 0,
++    __kabi_reserved_backport1: 0,
++    __kabi_reserved_backport2: 0,
++    __kabi_reserved_backport3: 0,
++    __kabi_reserved_backport4: 0,
++    __kabi_reserved_backport5: 0,
++    __kabi_reserved_backport6: 0,
++    __kabi_reserved_backport7: 0,
+ };
+ 
+ fn next_debug_id() -> usize {
+@@ -298,6 +305,10 @@ fn init(_module: &'static kernel::ThisModule) -> Result<Self> {
+         // SAFETY: The module initializer never runs twice, so we only call this once.
+         unsafe { crate::context::CONTEXTS.init() };
+ 
++        // SAFETY: Nobody will access this except through tracepoints triggered by this driver, so
++        // currently safe to write.
++        unsafe { bindings::RUST_BINDER_LAYOUT = RUST_BINDER_LAYOUT };
++
+         // SAFETY: This just accesses global booleans.
+         #[cfg(CONFIG_ANDROID_BINDER_IPC)]
+         unsafe {
+diff --git a/drivers/android/binder/thread.rs b/drivers/android/binder/thread.rs
+index eca468264..2f1e371e3 100644
+--- a/drivers/android/binder/thread.rs
++++ b/drivers/android/binder/thread.rs
+@@ -428,6 +428,12 @@ pub(crate) struct ThreadPrioState {
+     arc_offset: Arc::<Thread>::DATA_OFFSET,
+     process: offset_of!(Thread, process),
+     id: offset_of!(Thread, id),
++    __bindgen_anon_1: kernel::bindings::rb_thread_layout__bindgen_ty_1 {
++        task: offset_of!(Thread, task),
++    },
++    __kabi_reserved_backport1: 0,
++    __kabi_reserved_backport2: 0,
++    __kabi_reserved_backport3: 0,
+ };
+ 
+ /// This represents a thread that's used with binder.
+diff --git a/drivers/android/binder/transaction.rs b/drivers/android/binder/transaction.rs
+index 1fdb1942a..2473be68c 100644
+--- a/drivers/android/binder/transaction.rs
++++ b/drivers/android/binder/transaction.rs
+@@ -34,6 +34,10 @@
+     from_thread: offset_of!(Transaction, from),
+     to_proc: offset_of!(Transaction, to),
+     target_node: offset_of!(Transaction, target_node),
++    __kabi_reserved_backport0: 0,
++    __kabi_reserved_backport1: 0,
++    __kabi_reserved_backport2: 0,
++    __kabi_reserved_backport3: 0,
+ };
+ 
+ #[pin_data(PinnedDrop)]
+diff --git a/drivers/android/vendor_hooks.c b/drivers/android/vendor_hooks.c
+index 81865ed4d..ce07ef5c5 100644
+--- a/drivers/android/vendor_hooks.c
++++ b/drivers/android/vendor_hooks.c
+@@ -166,6 +166,7 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_ufs_link_startup);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_ufs_dev_cmd_completion);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_ufs_wait_for_uic_cmd);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_ufs_transfer_rsp_status);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_ufs_mcq_cleanup);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_f2fs_down_read);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_f2fs_improve_priority);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_f2fs_restore_priority);
+@@ -598,6 +599,8 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_compact_bypass);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_compact_finished);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_direct_reclaim_enter);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_direct_reclaim_exit);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_direct_reclaim_start);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_direct_reclaim_end);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_may_oom_exit);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_calculate_totalreserve_pages);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_madvise_cold_pageout_skip);
+@@ -722,4 +725,8 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_dwc3_core_soft_reset);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_dwc3_xhci_soft_reset);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_cma_release_bypass);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_cma_alloc_end);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_cma_alloc_lat_start);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_cma_alloc_lat_end);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_dma_heap_buffer_alloc_lat_start);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_dma_heap_buffer_alloc_lat_end);
+ 
+diff --git a/drivers/dma-buf/dma-heap.c b/drivers/dma-buf/dma-heap.c
+index abc2b4c94..744cf3ff4 100644
+--- a/drivers/dma-buf/dma-heap.c
++++ b/drivers/dma-buf/dma-heap.c
+@@ -82,6 +82,7 @@ struct dma_buf *dma_heap_buffer_alloc(struct dma_heap *heap, size_t len,
+ 				      u64 heap_flags)
+ {
+ 	struct dma_buf *dma_buf;
++	u64 stime = 0;
+ 
+ 	if (fd_flags & ~DMA_HEAP_VALID_FD_FLAGS)
+ 		return ERR_PTR(-EINVAL);
+@@ -98,8 +99,10 @@ struct dma_buf *dma_heap_buffer_alloc(struct dma_heap *heap, size_t len,
+ 
+ 	trace_android_vh_dma_heap_buffer_alloc_start(heap->name, len,
+ 			fd_flags, heap_flags);
++	trace_android_vh_dma_heap_buffer_alloc_lat_start(&stime);
+ 	dma_buf = heap->ops->allocate(heap, len, fd_flags, heap_flags);
+ 	trace_android_vh_dma_heap_buffer_alloc_end(heap->name, len);
++	trace_android_vh_dma_heap_buffer_alloc_lat_end(stime, len, dma_buf);
+ 
+ 	return dma_buf;
+ }
+diff --git a/drivers/input/Kconfig b/drivers/input/Kconfig
+index 3bdbd3431..030959782 100644
+--- a/drivers/input/Kconfig
++++ b/drivers/input/Kconfig
+@@ -25,6 +25,19 @@ config INPUT
+ 
+ if INPUT
+ 
++config INPUT_FOVIK_TOUCH
++	bool "Fovik short touch response for Xiaomi popsicle"
++	depends on INPUT=y && ARM64 && CPU_FREQ && CPU_IDLE && PM_SLEEP
++	depends on OF && INTERCONNECT=y
++	help
++	  Use consecutive touchscreen reports to request a one-step frequency
++	  increase and a local idle latency limit on the SM8850 medium cluster.
++	  The fovik_touch.mode parameter selects frequency (bit 0) and idle
++	  latency (bit 1). While enabled, fovik_touch.bandwidth_mask requests
++	  peak DDR (bit 0) and LLCC (bit 1) bandwidth on Canoe. Both masks
++	  default to 3. Setting mode to 0 releases all requests and removes
++	  the input handler. Select N for other devices.
++
+ config INPUT_LEDS
+ 	tristate "Export input device LEDs in sysfs"
+ 	depends on LEDS_CLASS
+diff --git a/drivers/input/Makefile b/drivers/input/Makefile
+index c78753274..b7c017b7f 100644
+--- a/drivers/input/Makefile
++++ b/drivers/input/Makefile
+@@ -14,6 +14,7 @@ obj-$(CONFIG_INPUT_SPARSEKMAP)	+= sparse-keymap.o
+ obj-$(CONFIG_INPUT_MATRIXKMAP)	+= matrix-keymap.o
+ obj-$(CONFIG_INPUT_VIVALDIFMAP)	+= vivaldi-fmap.o
+ 
++obj-$(CONFIG_INPUT_FOVIK_TOUCH)	+= fovik_touch.o
+ obj-$(CONFIG_INPUT_LEDS)	+= input-leds.o
+ obj-$(CONFIG_INPUT_MOUSEDEV)	+= mousedev.o
+ obj-$(CONFIG_INPUT_JOYDEV)	+= joydev.o
+diff --git a/drivers/input/fovik_touch.c b/drivers/input/fovik_touch.c
+new file mode 100644
+index 000000000..57d2c7424
+--- /dev/null
++++ b/drivers/input/fovik_touch.c
+@@ -0,0 +1,647 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Short touch response for the Xiaomi 17 Pro Max (popsicle). */
++
++#include <linux/atomic.h>
++#include <linux/cpu.h>
++#include <linux/cpufreq.h>
++#include <linux/hrtimer.h>
++#include <linux/input.h>
++#include <linux/interconnect.h>
++#include <linux/ktime.h>
++#include <linux/moduleparam.h>
++#include <linux/mutex.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/pm_qos.h>
++#include <linux/slab.h>
++#include <linux/suspend.h>
++#include <linux/workqueue.h>
++#include <dt-bindings/interconnect/qcom,icc.h>
++
++#define TOUCH_FRAME_NS		16670000ULL
++#define TOUCH_HOLD_NS		(20ULL * NSEC_PER_MSEC)
++#define TOUCH_LIMIT_NS		(48ULL * NSEC_PER_MSEC)
++#define TOUCH_REST_NS		(32ULL * NSEC_PER_MSEC)
++#define TOUCH_MAX_FLOOR_KHZ	1996800U
++#define TOUCH_LATENCY_US	200
++#define TOUCH_MEDIUM_CPUS	6
++#define TOUCH_FREQ		BIT(0)
++#define TOUCH_IDLE		BIT(1)
++
++struct touch_source {
++	struct input_handle handle;
++	u64 last_move;
++};
++
++static DEFINE_SPINLOCK(touch_lock);
++static DEFINE_MUTEX(touch_control);
++static unsigned int touch_mode = TOUCH_FREQ | TOUCH_IDLE;
++static bool touch_ready;
++static bool touch_paused = true;
++static bool touch_suspended;
++static unsigned int touch_cpu;
++static u64 touch_deadline;
++static u64 touch_limit;
++static u64 touch_next;
++static struct workqueue_struct *touch_wq;
++static struct hrtimer touch_timer;
++static struct cpufreq_policy *touch_policy;
++static struct freq_qos_request touch_freq;
++static struct dev_pm_qos_request touch_idle;
++static atomic64_t touch_windows;
++static atomic64_t touch_freq_votes;
++static atomic64_t touch_last_floor_khz;
++static atomic64_t touch_idle_votes;
++
++static bool touch_window_active(void);
++
++struct touch_bus {
++	const char *node;
++	const char *provider;
++	u32 src_id, dst_id;
++	u32 width, khz;
++	struct platform_device *consumer, *supplier;
++	struct icc_path *path;
++	atomic64_t votes;
++};
++
++/* Canoe slow paths, indexed by qcom,dcvs-hw-type. Peak kB/s = kHz * width. */
++static struct touch_bus touch_buses[] = {
++	{
++		.node = "/soc/qcom,dcvs/ddr/sp", .provider = "qcom,canoe-mc_virt",
++		.src_id = 3, .dst_id = 512, .width = 4, .khz = 1353000,
++	}, {
++		.node = "/soc/qcom,dcvs/llcc/sp", .provider = "qcom,canoe-gem_noc",
++		.src_id = 2, .dst_id = 554, .width = 16, .khz = 533000,
++	},
++};
++static DEFINE_MUTEX(touch_bus_lock);
++static unsigned int bandwidth_mask = BIT(0) | BIT(1);
++static atomic64_t bandwidth_active;
++static atomic64_t bandwidth_errors;
++static u64 bandwidth_retry_after;
++static bool bandwidth_ready;
++static bool bandwidth_tried;
++
++/* Unbind holds the device lock while notifying us. Never wait for it here. */
++static bool touch_device_bound(struct platform_device *pdev)
++{
++	bool bound;
++
++	if (!pdev || !device_trylock(&pdev->dev))
++		return false;
++	bound = device_is_bound(&pdev->dev);
++	device_unlock(&pdev->dev);
++	return bound;
++}
++
++static void touch_bus_put(struct touch_bus *bus)
++{
++	if (bus->path)
++		icc_put(bus->path);
++	platform_device_put(bus->consumer);
++	platform_device_put(bus->supplier);
++	bus->path = NULL;
++	bus->consumer = NULL;
++	bus->supplier = NULL;
++}
++
++static bool touch_bus_get(unsigned int index)
++{
++	struct touch_bus *bus = &touch_buses[index];
++	struct device_node *sp, *hw, *provider = NULL;
++	u32 cells[4], type, width;
++	struct icc_path *path;
++
++	if (bus->path)
++		return true;
++	sp = of_find_node_by_path(bus->node);
++	if (!sp)
++		return false;
++	hw = of_get_parent(sp);
++	if (!hw || !of_device_is_available(sp) ||
++	    !of_device_is_compatible(sp, "qcom,dcvs-path") ||
++	    of_property_read_u32(sp, "qcom,dcvs-path-type", &type) || type ||
++	    !of_device_is_compatible(hw, "qcom,dcvs-hw") ||
++	    of_property_read_u32(hw, "qcom,dcvs-hw-type", &type) || type != index ||
++	    of_property_read_u32(hw, "qcom,bus-width", &width) || width != bus->width ||
++	    of_property_count_u32_elems(sp, "interconnects") != ARRAY_SIZE(cells) ||
++	    of_property_read_u32_array(sp, "interconnects", cells, ARRAY_SIZE(cells)) ||
++	    cells[0] != cells[2] || cells[1] != bus->src_id || cells[3] != bus->dst_id)
++		goto out;
++
++	provider = of_find_node_by_phandle(cells[0]);
++	if (!provider || !of_device_is_compatible(provider, bus->provider) ||
++	    of_property_read_bool(provider, "qcom,stub"))
++		goto out;
++	bus->consumer = of_find_device_by_node(sp);
++	bus->supplier = of_find_device_by_node(provider);
++	if (!touch_device_bound(bus->consumer) || !touch_device_bound(bus->supplier))
++		goto out;
++
++	/* This allocates a separate request on each node of the existing route. */
++	path = of_icc_get(&bus->consumer->dev, NULL);
++	if (!IS_ERR_OR_NULL(path)) {
++		icc_set_tag(path, QCOM_ICC_TAG_ACTIVE_ONLY);
++		bus->path = path;
++	}
++out:
++	of_node_put(provider);
++	of_node_put(hw);
++	of_node_put(sp);
++	if (!bus->path)
++		touch_bus_put(bus);
++	return !!bus->path;
++}
++
++static void touch_bus_clear_locked(bool drop)
++{
++	unsigned int active = atomic64_read(&bandwidth_active);
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(touch_buses); i++) {
++		struct touch_bus *bus = &touch_buses[i];
++
++		/* icc_put detaches even when its implicit zero request fails. */
++		if ((active & BIT(i)) && icc_set_bw(bus->path, 0, 0)) {
++			atomic64_inc(&bandwidth_errors);
++			if (icc_set_bw(bus->path, 0, 0)) {
++				atomic64_inc(&bandwidth_errors);
++				bandwidth_retry_after = ktime_get_boottime_ns() + NSEC_PER_SEC;
++				touch_bus_put(bus);
++				continue;
++			}
++		}
++		if (drop)
++			touch_bus_put(bus);
++	}
++	atomic64_set(&bandwidth_active, 0);
++}
++
++static int touch_bus_event(struct notifier_block *nb, unsigned long action, void *data)
++{
++	unsigned int i;
++
++	if (action != BUS_NOTIFY_UNBIND_DRIVER && action != BUS_NOTIFY_DEL_DEVICE)
++		return NOTIFY_DONE;
++
++	mutex_lock(&touch_bus_lock);
++	for (i = 0; i < ARRAY_SIZE(touch_buses); i++) {
++		struct touch_bus *bus = &touch_buses[i];
++
++		if (bus->path && (&bus->consumer->dev == data || &bus->supplier->dev == data)) {
++			touch_bus_clear_locked(true);
++			break;
++		}
++	}
++	mutex_unlock(&touch_bus_lock);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block touch_bus_notifier = {
++	.notifier_call = touch_bus_event,
++};
++
++static void touch_vote_bandwidth(void)
++{
++	unsigned int i;
++
++	if (!bandwidth_mask || bandwidth_tried)
++		return;
++	bandwidth_tried = true;
++	mutex_lock(&touch_bus_lock);
++	if (ktime_get_boottime_ns() < bandwidth_retry_after)
++		goto out;
++	for (i = 0; i < ARRAY_SIZE(touch_buses); i++) {
++		struct touch_bus *bus = &touch_buses[i];
++
++		if (!(bandwidth_mask & BIT(i)))
++			continue;
++		if (!touch_bus_get(i))
++			goto failed;
++		if (!touch_window_active())
++			goto clear;
++		if (icc_set_bw(bus->path, 0, bus->khz * bus->width))
++			goto failed;
++		atomic64_or(BIT(i), &bandwidth_active);
++		atomic64_inc(&bus->votes);
++	}
++	goto out;
++failed:
++	atomic64_inc(&bandwidth_errors);
++	bandwidth_retry_after = ktime_get_boottime_ns() + NSEC_PER_SEC;
++clear:
++	touch_bus_clear_locked(true);
++out:
++	mutex_unlock(&touch_bus_lock);
++}
++
++static void touch_release_votes(void)
++{
++	if (dev_pm_qos_request_active(&touch_idle))
++		dev_pm_qos_remove_request(&touch_idle);
++	if (touch_policy) {
++		freq_qos_remove_request(&touch_freq);
++		cpufreq_cpu_put(touch_policy);
++		touch_policy = NULL;
++	}
++	mutex_lock(&touch_bus_lock);
++	touch_bus_clear_locked(READ_ONCE(touch_paused));
++	mutex_unlock(&touch_bus_lock);
++	bandwidth_tried = false;
++}
++
++/* Close the window after releasing its requests. */
++static bool touch_window_active(void)
++{
++	unsigned long flags;
++	bool active;
++
++	spin_lock_irqsave(&touch_lock, flags);
++	active = !touch_paused && touch_deadline > ktime_get_boottime_ns();
++	spin_unlock_irqrestore(&touch_lock, flags);
++	return active;
++}
++
++/* Pick the next regular OPP above the effective floor, even on unsorted tables. */
++static unsigned int touch_next_floor(struct cpufreq_policy *policy)
++{
++	struct cpufreq_frequency_table *entry;
++	unsigned int low, high, target = 0;
++
++	if (!policy->freq_table || cpumask_empty(policy->cpus) ||
++	    cpumask_weight(policy->related_cpus) != TOUCH_MEDIUM_CPUS ||
++	    cpumask_last(policy->related_cpus) != TOUCH_MEDIUM_CPUS - 1)
++		return 0;
++
++	low = max_t(s32, policy->min, freq_qos_read_value(&policy->constraints, FREQ_QOS_MIN));
++	high = min_t(s32, policy->max, freq_qos_read_value(&policy->constraints, FREQ_QOS_MAX));
++	high = min(high, TOUCH_MAX_FLOOR_KHZ);
++	if (low >= high)
++		return 0;
++
++	cpufreq_for_each_valid_entry(entry, policy->freq_table) {
++		if (entry->flags & (CPUFREQ_BOOST_FREQ | CPUFREQ_INEFFICIENT_FREQ))
++			continue;
++		if (entry->frequency > low && entry->frequency <= high &&
++		    (!target || entry->frequency < target))
++			target = entry->frequency;
++	}
++	return target;
++}
++
++static void touch_vote_frequency(unsigned int cpu)
++{
++	struct cpufreq_policy *policy = cpufreq_cpu_get(cpu);
++	unsigned int target = 0;
++
++	if (!policy)
++		return;
++
++	if (down_read_trylock(&policy->rwsem)) {
++		target = touch_next_floor(policy);
++		up_read(&policy->rwsem);
++	}
++	if (target && touch_window_active() &&
++	    freq_qos_add_request(&policy->constraints, &touch_freq, FREQ_QOS_MIN, target) >= 0) {
++		touch_policy = policy;
++		atomic64_set(&touch_last_floor_khz, target);
++		atomic64_inc(&touch_freq_votes);
++		return;
++	}
++	cpufreq_cpu_put(policy);
++}
++
++static void touch_vote_idle(unsigned int cpu)
++{
++	struct device *dev = get_cpu_device(cpu);
++
++	if (dev && cpu_online(cpu) && touch_window_active() &&
++	    dev_pm_qos_add_request(dev, &touch_idle, DEV_PM_QOS_RESUME_LATENCY,
++				   TOUCH_LATENCY_US) >= 0)
++		atomic64_inc(&touch_idle_votes);
++}
++
++/* All QoS changes run in workqueue context, outside the input event lock. */
++static void touch_workfn(struct work_struct *work)
++{
++	unsigned int mode, cpu;
++	unsigned long flags;
++
++	spin_lock_irqsave(&touch_lock, flags);
++	if (!touch_deadline) {
++		spin_unlock_irqrestore(&touch_lock, flags);
++		return;
++	}
++	if (touch_paused || touch_deadline <= ktime_get_boottime_ns()) {
++		spin_unlock_irqrestore(&touch_lock, flags);
++		goto release;
++	}
++	mode = touch_mode;
++	cpu = touch_cpu;
++	hrtimer_start(&touch_timer, ns_to_ktime(touch_deadline), HRTIMER_MODE_ABS);
++	spin_unlock_irqrestore(&touch_lock, flags);
++
++	if ((mode & TOUCH_FREQ) && !touch_policy)
++		touch_vote_frequency(cpu);
++	if ((mode & TOUCH_IDLE) && !dev_pm_qos_request_active(&touch_idle))
++		touch_vote_idle(cpu);
++	if (mode && touch_window_active())
++		touch_vote_bandwidth();
++	if (touch_window_active())
++		return;
++
++release:
++	touch_release_votes();
++	spin_lock_irqsave(&touch_lock, flags);
++	if (touch_deadline) {
++		touch_deadline = 0;
++		touch_next = ktime_get_boottime_ns() + TOUCH_REST_NS;
++	}
++	spin_unlock_irqrestore(&touch_lock, flags);
++}
++static DECLARE_WORK(touch_work, touch_workfn);
++
++static enum hrtimer_restart touch_expire(struct hrtimer *timer)
++{
++	queue_work(touch_wq, &touch_work);
++	return HRTIMER_NORESTART;
++}
++
++static void touch_motion(unsigned int cpu)
++{
++	u64 now;
++
++	/* The input core serializes reports with interrupts disabled. */
++	spin_lock(&touch_lock);
++	if (touch_paused)
++		goto out;
++
++	now = ktime_get_boottime_ns();
++	if (touch_deadline) {
++		if (now < touch_deadline)
++			touch_deadline = max(touch_deadline,
++					     min(now + TOUCH_HOLD_NS, touch_limit));
++	} else if (now >= touch_next && cpu < TOUCH_MEDIUM_CPUS) {
++		touch_cpu = cpu;
++		touch_limit = now + TOUCH_LIMIT_NS;
++		touch_deadline = now + TOUCH_HOLD_NS;
++		atomic64_inc(&touch_windows);
++		queue_work(touch_wq, &touch_work);
++	}
++out:
++	spin_unlock(&touch_lock);
++}
++
++static unsigned int touch_events(struct input_handle *handle,
++				 struct input_value *values, unsigned int count)
++{
++	struct touch_source *source = handle->private;
++	bool moved = false;
++	unsigned int i;
++
++	for (i = 0; i < count; i++) {
++		const struct input_value *value = &values[i];
++		u64 now;
++
++		if (value->type == EV_KEY && value->code == BTN_TOUCH)
++			source->last_move = 0;
++		if (value->type == EV_ABS &&
++		    (value->code == ABS_MT_POSITION_X || value->code == ABS_MT_POSITION_Y))
++			moved = true;
++		if (value->type != EV_SYN || value->code != SYN_REPORT)
++			continue;
++		if (moved && test_bit(BTN_TOUCH, handle->dev->key)) {
++			now = ktime_get_boottime_ns();
++			if (source->last_move && now - source->last_move <= TOUCH_FRAME_NS)
++				touch_motion(smp_processor_id());
++			source->last_move = now;
++		}
++		moved = false;
++	}
++	return count;
++}
++
++/* Serialize pause, timer cancellation, work drainage and vote removal. */
++static void touch_stop(void)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&touch_lock, flags);
++	touch_paused = true;
++	touch_deadline = 0;
++	spin_unlock_irqrestore(&touch_lock, flags);
++
++	hrtimer_cancel(&touch_timer);
++	cancel_work_sync(&touch_work);
++	touch_release_votes();
++}
++
++static void touch_resume(void)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&touch_lock, flags);
++	touch_paused = touch_suspended || !touch_mode;
++	spin_unlock_irqrestore(&touch_lock, flags);
++}
++
++static bool touch_match(struct input_handler *handler, struct input_dev *dev)
++{
++	return dev->name && (!strcmp(dev->name, "Xiaomi_Touch_Input_0") ||
++			     !strcmp(dev->name, "Xiaomi_Touch_Input_1")) &&
++		test_bit(INPUT_PROP_DIRECT, dev->propbit) &&
++		test_bit(BTN_TOUCH, dev->keybit) &&
++		test_bit(ABS_MT_POSITION_X, dev->absbit) &&
++		test_bit(ABS_MT_POSITION_Y, dev->absbit);
++}
++
++static int touch_connect(struct input_handler *handler, struct input_dev *dev,
++			 const struct input_device_id *id)
++{
++	struct touch_source *source;
++	int ret;
++
++	source = kzalloc(sizeof(*source), GFP_KERNEL);
++	if (!source)
++		return -ENOMEM;
++
++	source->handle.dev = dev;
++	source->handle.handler = handler;
++	source->handle.private = source;
++	source->handle.name = handler->name;
++	ret = input_register_handle(&source->handle);
++	if (ret)
++		goto free_source;
++
++	ret = input_open_device(&source->handle);
++	if (!ret)
++		return 0;
++
++	input_unregister_handle(&source->handle);
++free_source:
++	kfree(source);
++	return ret;
++}
++
++static void touch_disconnect(struct input_handle *handle)
++{
++	input_close_device(handle);
++	input_unregister_handle(handle);
++	kfree(handle->private);
++}
++
++static const struct input_device_id touch_ids[] = {
++	{ .flags = INPUT_DEVICE_ID_MATCH_EVBIT, .evbit = { BIT_MASK(EV_ABS) } },
++	{ },
++};
++
++static struct input_handler touch_handler = {
++	.name = "fovik-touch",
++	.id_table = touch_ids,
++	.match = touch_match,
++	.connect = touch_connect,
++	.disconnect = touch_disconnect,
++	.events = touch_events,
++};
++
++static int touch_pm_event(struct notifier_block *nb, unsigned long action, void *unused)
++{
++	mutex_lock(&touch_control);
++	switch (action) {
++	case PM_SUSPEND_PREPARE:
++	case PM_HIBERNATION_PREPARE:
++	case PM_RESTORE_PREPARE:
++		touch_suspended = true;
++		touch_stop();
++		break;
++	case PM_POST_SUSPEND:
++	case PM_POST_HIBERNATION:
++	case PM_POST_RESTORE:
++		touch_suspended = false;
++		touch_resume();
++		break;
++	}
++	mutex_unlock(&touch_control);
++	return NOTIFY_OK;
++}
++
++static struct notifier_block touch_pm_notifier = {
++	.notifier_call = touch_pm_event,
++};
++
++static int touch_set_mode(const char *value, const struct kernel_param *kp)
++{
++	unsigned int *setting = kp->arg;
++	unsigned int mode;
++	int ret = kstrtouint(value, 0, &mode);
++
++	if (ret)
++		return ret;
++	if (mode & ~(TOUCH_FREQ | TOUCH_IDLE))
++		return -EINVAL;
++
++	if (system_state == SYSTEM_BOOTING) {
++		*setting = mode;
++		return 0;
++	}
++
++	/* Keep input register and close callbacks outside sleep transitions. */
++	if (!mutex_trylock(&system_transition_mutex))
++		return -EBUSY;
++	mutex_lock(&touch_control);
++	if (!touch_ready) {
++		ret = -ENODEV;
++		goto unlock;
++	}
++	if (touch_suspended) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++	if (setting == &bandwidth_mask && mode && !bandwidth_ready) {
++		ret = -ENODEV;
++		goto unlock;
++	}
++	if (mode == *setting)
++		goto unlock;
++
++	touch_stop();
++	if (setting == &bandwidth_mask) {
++		WRITE_ONCE(bandwidth_mask, mode);
++	} else if (!mode) {
++		input_unregister_handler(&touch_handler);
++	} else if (!touch_mode) {
++		ret = input_register_handler(&touch_handler);
++		if (ret)
++			goto unlock;
++	}
++	if (setting == &touch_mode)
++		WRITE_ONCE(touch_mode, mode);
++	touch_resume();
++
++unlock:
++	mutex_unlock(&touch_control);
++	mutex_unlock(&system_transition_mutex);
++	return ret;
++}
++
++static int touch_get_count(char *buffer, const struct kernel_param *kp)
++{
++	return sysfs_emit(buffer, "%lld\n", atomic64_read(kp->arg));
++}
++
++static const struct kernel_param_ops touch_mode_ops = {
++	.set = touch_set_mode,
++	.get = param_get_uint,
++};
++static const struct kernel_param_ops touch_count_ops = {
++	.get = touch_get_count,
++};
++module_param_cb(mode, &touch_mode_ops, &touch_mode, 0644);
++module_param_cb(bandwidth_mask, &touch_mode_ops, &bandwidth_mask, 0644);
++module_param_cb(bandwidth_active, &touch_count_ops, &bandwidth_active, 0444);
++module_param_cb(bandwidth_errors, &touch_count_ops, &bandwidth_errors, 0444);
++module_param_cb(ddr_votes, &touch_count_ops, &touch_buses[0].votes, 0444);
++module_param_cb(llcc_votes, &touch_count_ops, &touch_buses[1].votes, 0444);
++module_param_cb(windows, &touch_count_ops, &touch_windows, 0444);
++module_param_cb(freq_votes, &touch_count_ops, &touch_freq_votes, 0444);
++module_param_cb(last_floor_khz, &touch_count_ops, &touch_last_floor_khz, 0444);
++module_param_cb(idle_votes, &touch_count_ops, &touch_idle_votes, 0444);
++
++static int __init fovik_touch_init(void)
++{
++	int ret;
++
++	hrtimer_init(&touch_timer, CLOCK_BOOTTIME, HRTIMER_MODE_ABS);
++	touch_timer.function = touch_expire;
++	touch_wq = alloc_ordered_workqueue("fovik_touch", WQ_HIGHPRI);
++	if (!touch_wq)
++		return -ENOMEM;
++
++	ret = register_pm_notifier(&touch_pm_notifier);
++	if (ret)
++		goto destroy_wq;
++	mutex_lock(&touch_control);
++	if (touch_mode)
++		ret = input_register_handler(&touch_handler);
++	if (!ret) {
++		if (!bus_register_notifier(&platform_bus_type, &touch_bus_notifier)) {
++			bandwidth_ready = true;
++		} else {
++			bandwidth_mask = 0;
++			atomic64_inc(&bandwidth_errors);
++		}
++		touch_ready = true;
++		touch_resume();
++	}
++	mutex_unlock(&touch_control);
++	if (!ret)
++		return 0;
++
++	unregister_pm_notifier(&touch_pm_notifier);
++destroy_wq:
++	destroy_workqueue(touch_wq);
++	touch_wq = NULL;
++	return ret;
++}
++late_initcall(fovik_touch_init);
+diff --git a/drivers/interconnect/core.c b/drivers/interconnect/core.c
+index 7e9b996b4..e3d3350b0 100644
+--- a/drivers/interconnect/core.c
++++ b/drivers/interconnect/core.c
+@@ -526,7 +526,7 @@ struct icc_path *of_icc_get_by_index(struct device *dev, int idx)
+ 	path->name = kasprintf(GFP_KERNEL, "%s-%s",
+ 			       src_data->node->name, dst_data->node->name);
+ 	if (!path->name) {
+-		kfree(path);
++		icc_put(path);
+ 		path = ERR_PTR(-ENOMEM);
+ 	}
+ 
+@@ -624,8 +624,9 @@ struct icc_path *icc_get(struct device *dev, const char *src, const char *dst)
+ 
+ 	path->name = kasprintf(GFP_KERNEL, "%s-%s", src_node->name, dst_node->name);
+ 	if (!path->name) {
+-		kfree(path);
+-		path = ERR_PTR(-ENOMEM);
++		mutex_unlock(&icc_lock);
++		icc_put(path);
++		return ERR_PTR(-ENOMEM);
+ 	}
+ out:
+ 	mutex_unlock(&icc_lock);
+diff --git a/drivers/ufs/core/ufs-mcq.c b/drivers/ufs/core/ufs-mcq.c
+index a118b2e12..5b2b6c894 100644
+--- a/drivers/ufs/core/ufs-mcq.c
++++ b/drivers/ufs/core/ufs-mcq.c
+@@ -16,6 +16,9 @@
+ #include <scsi/scsi_cmnd.h>
+ #include <linux/bitfield.h>
+ #include <linux/iopoll.h>
++#include <trace/hooks/ufshcd.h>
++#include <linux/android_kabi.h>
++ANDROID_KABI_DECLONLY(trace_eval_map);
+ 
+ #define MAX_QUEUE_SUP GENMASK(7, 0)
+ #define QCFGPTR GENMASK(23, 16)
+@@ -566,6 +569,8 @@ int ufshcd_mcq_sq_cleanup(struct ufs_hba *hba, int task_tag)
+ 
+ 	mutex_lock(&hwq->sq_mutex);
+ 
++	trace_android_vh_ufs_mcq_cleanup(hba, task_tag, true);
++
+ 	/* stop the SQ fetching before working on it */
+ 	err = ufshcd_mcq_sq_stop(hba, hwq);
+ 	if (err)
+@@ -593,6 +598,7 @@ int ufshcd_mcq_sq_cleanup(struct ufs_hba *hba, int task_tag)
+ 		err = -ETIMEDOUT;
+ 
+ unlock:
++	trace_android_vh_ufs_mcq_cleanup(hba, task_tag, false);
+ 	mutex_unlock(&hwq->sq_mutex);
+ 	return err;
+ }
+diff --git a/include/linux/arm-smccc.h b/include/linux/arm-smccc.h
+index ee2708dda..2c4189bf8 100644
+--- a/include/linux/arm-smccc.h
++++ b/include/linux/arm-smccc.h
+@@ -100,6 +100,12 @@
+ 			   ARM_SMCCC_SMC_32,				\
+ 			   0, 0x3fff)
+ 
++/* C1-Pro erratum 4193714: SME DVMSync early acknowledgement */
++#define ARM_SMCCC_CPU_WORKAROUND_4193714				\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_CPU, 0x10)
++
+ #define ARM_SMCCC_VENDOR_HYP_CALL_UID_FUNC_ID				\
+ 	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
+ 			   ARM_SMCCC_SMC_32,				\
+diff --git a/include/linux/lz4p.h b/include/linux/lz4p.h
+new file mode 100644
+index 000000000..36ca60e2f
+--- /dev/null
++++ b/include/linux/lz4p.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * LZ4P - AArch64 superscalar/NEON accelerated LZ4 kernel interface
++ * Copyright (C) 2024, X-Ring technologies Inc., All rights reserved.
++ */
++#ifndef __LINUX_LZ4P_H__
++#define __LINUX_LZ4P_H__
++
++#include <linux/lz4.h>
++#include <linux/types.h>
++
++#define LZ4P_MEM_COMPRESS	LZ4_MEM_COMPRESS
++
++int LZ4P_compress_fast(const void *source, void *dest, int inputSize,
++		       int maxOutputSize, int acceleration, void *wrkmem);
++
++int LZ4P_compress_default(const void *source, void *dest, int inputSize,
++			  int maxOutputSize, void *wrkmem);
++
++#endif /* __LINUX_LZ4P_H__ */
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index fba4a5364..aa7d89f94 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1636,7 +1636,11 @@ struct task_struct {
+ 	struct callback_head		l1d_flush_kill;
+ #endif
+ 	ANDROID_KABI_USE(1, struct task_dma_buf_info *dmabuf_info);
++#ifdef CONFIG_ARM64_ERRATUM_4193714
++	ANDROID_KABI_USE(2, u64 __donotuse_b448672457);
++#else
+ 	ANDROID_KABI_RESERVE(2);
++#endif
+ 	ANDROID_KABI_RESERVE(3);
+ 	ANDROID_KABI_RESERVE(4);
+ 	ANDROID_KABI_RESERVE(5);
+diff --git a/include/trace/hooks/dmabuf.h b/include/trace/hooks/dmabuf.h
+index 22aca69f8..835ffa95e 100644
+--- a/include/trace/hooks/dmabuf.h
++++ b/include/trace/hooks/dmabuf.h
+@@ -32,6 +32,12 @@ DECLARE_HOOK(android_vh_dma_buf_attr_show_end,
+ DECLARE_HOOK(android_vh_dma_buf_release,
+ 		TP_PROTO(struct dma_buf *data),
+ 		TP_ARGS(data));
++DECLARE_HOOK(android_vh_dma_heap_buffer_alloc_lat_start,
++	TP_PROTO(unsigned long long *stime),
++	TP_ARGS(stime));
++DECLARE_HOOK(android_vh_dma_heap_buffer_alloc_lat_end,
++	TP_PROTO(unsigned long long stime, size_t len, struct dma_buf *dma_buf),
++	TP_ARGS(stime, len, dma_buf));
+ #endif /* _TRACE_HOOK_DMABUF_H */
+ /* This part must be outside protection */
+ #include <trace/define_trace.h>
+diff --git a/include/trace/hooks/mm.h b/include/trace/hooks/mm.h
+index 02105aec0..be9c2fb57 100644
+--- a/include/trace/hooks/mm.h
++++ b/include/trace/hooks/mm.h
+@@ -527,6 +527,12 @@ DECLARE_HOOK(android_vh_mm_direct_reclaim_enter,
+ DECLARE_HOOK(android_vh_mm_direct_reclaim_exit,
+ 	TP_PROTO(unsigned long did_some_progress, int retry_times),
+ 	TP_ARGS(did_some_progress, retry_times));
++DECLARE_HOOK(android_vh_mm_direct_reclaim_start,
++       TP_PROTO(u64 *stime),
++       TP_ARGS(stime));
++DECLARE_HOOK(android_vh_mm_direct_reclaim_end,
++       TP_PROTO(unsigned int order, u64 stime),
++       TP_ARGS(order, stime));
+ struct oom_control;
+ DECLARE_HOOK(android_vh_mm_may_oom_exit,
+ 	TP_PROTO(struct oom_control *oc, unsigned long did_some_progress),
+@@ -763,6 +769,12 @@ DECLARE_HOOK(android_vh_swap_writepage_end,
+ 	TP_PROTO(struct page *page, struct writeback_control *wbc,
+ 		unsigned long swap_writepage_start),
+ 	TP_ARGS(page, wbc, swap_writepage_start));
++DECLARE_HOOK(android_vh_cma_alloc_lat_start,
++	TP_PROTO(unsigned long long *stime),
++	TP_ARGS(stime));
++DECLARE_HOOK(android_vh_cma_alloc_lat_end,
++	TP_PROTO(unsigned long long stime,unsigned long count),
++	TP_ARGS(stime,count));
+ #endif /* _TRACE_HOOK_MM_H */
+ 
+ /* This part must be outside protection */
+diff --git a/include/trace/hooks/rust_binder.h b/include/trace/hooks/rust_binder.h
+new file mode 100644
+index 000000000..64c40e277
+--- /dev/null
++++ b/include/trace/hooks/rust_binder.h
+@@ -0,0 +1,38 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Copyright (C) 2024 Google, Inc.
++ */
++
++#undef TRACE_SYSTEM
++#undef TRACE_INCLUDE_FILE
++#undef TRACE_INCLUDE_PATH
++#define TRACE_SYSTEM rust_binder
++#define TRACE_INCLUDE_FILE rust_binder
++#define TRACE_INCLUDE_PATH trace/hooks
++
++#if !defined(_RUST_BINDER_HOOK_H) || defined(TRACE_HEADER_MULTI_READ)
++#define _RUST_BINDER_HOOK_H
++
++#include <trace/hooks/vendor_hooks.h>
++
++typedef void *rust_binder_transaction;
++
++/*
++ * Following tracepoints are not exported in tracefs and provide a
++ * mechanism for vendor modules to hook and extend functionality
++ */
++
++DECLARE_HOOK(android_vh_rust_binder_set_priority,
++	TP_PROTO(rust_binder_transaction t, struct task_struct *task),
++	TP_ARGS(t, task));
++DECLARE_HOOK(android_vh_rust_binder_restore_priority,
++	TP_PROTO(struct task_struct *task),
++	TP_ARGS(task));
++DECLARE_HOOK(android_vh_rust_binder_looper_entry,
++	TP_PROTO(rust_binder_thread thread, unsigned int looper_flags),
++	TP_ARGS(thread, looper_flags));
++
++#endif /* _RUST_BINDER_HOOK_H */
++
++/* This part must be outside protection */
++#include <trace/define_trace.h>
+diff --git a/include/trace/hooks/ufshcd.h b/include/trace/hooks/ufshcd.h
+index 9f78fbefc..aefec588a 100644
+--- a/include/trace/hooks/ufshcd.h
++++ b/include/trace/hooks/ufshcd.h
+@@ -86,6 +86,10 @@ DECLARE_HOOK(android_vh_ufs_transfer_rsp_status,
+ 	TP_PROTO(struct ufs_hba *hba, struct ufshcd_lrb *lrbp, struct cq_entry *cqe, int result),
+ 	TP_ARGS(hba, lrbp, cqe, result));
+ 
++DECLARE_HOOK(android_vh_ufs_mcq_cleanup,
++	TP_PROTO(struct ufs_hba *hba, int task_tag, bool start),
++	TP_ARGS(hba, task_tag, start));
++
+ #endif /* _TRACE_HOOK_UFSHCD_H */
+ /* This part must be outside protection */
+ #include <trace/define_trace.h>
+diff --git a/lib/Makefile b/lib/Makefile
+index fc878e716..75035a3e6 100644
+--- a/lib/Makefile
++++ b/lib/Makefile
+@@ -179,6 +179,7 @@ obj-$(CONFIG_BCH) += bch.o
+ obj-$(CONFIG_LZO_COMPRESS) += lzo/
+ obj-$(CONFIG_LZO_DECOMPRESS) += lzo/
+ obj-$(CONFIG_LZ4_COMPRESS) += lz4/
++obj-$(CONFIG_CRYPTO_LZ4P) += lz4p/
+ obj-$(CONFIG_LZ4HC_COMPRESS) += lz4/
+ obj-$(CONFIG_LZ4_DECOMPRESS) += lz4/
+ obj-$(CONFIG_ZSTD_COMPRESS) += zstd/
+diff --git a/lib/lz4p/Makefile b/lib/lz4p/Makefile
+new file mode 100644
+index 000000000..1f90ad5d1
+--- /dev/null
++++ b/lib/lz4p/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-y += lz4p_compress.o lz4p_encode.o
+diff --git a/lib/lz4p/lz4p_compress.c b/lib/lz4p/lz4p_compress.c
+new file mode 100644
+index 000000000..51b5359d1
+--- /dev/null
++++ b/lib/lz4p/lz4p_compress.c
+@@ -0,0 +1,87 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * LZ4 - Fast LZ compression algorithm
++ * Copyright (C) 2011 - 2016, Yann Collet.
++ * BSD 2 - Clause License (http://www.opensource.org/licenses/bsd - license.php)
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions are
++ * met:
++ *	* Redistributions of source code must retain the above copyright
++ *	  notice, this list of conditions and the following disclaimer.
++ *	* Redistributions in binary form must reproduce the above
++ * copyright notice, this list of conditions and the following disclaimer
++ * in the documentation and/or other materials provided with the
++ * distribution.
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
++ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
++ * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
++ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
++ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
++ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ * You can contact the author at :
++ *	- LZ4 homepage : http://www.lz4.org
++ *	- LZ4 source repository : https://github.com/lz4/lz4
++ *
++ *	Changed for kernel usage by:
++ *	Sven Schmidt <4sschmid@informatik.uni-hamburg.de>
++ */
++/* Copyright (C) 2024, X-Ring technologies Inc., All rights reserved. */
++
++#include <linux/build_bug.h>
++#include <linux/lz4p.h>
++#include <linux/preempt.h>
++#include <linux/sizes.h>
++#include <linux/thread_info.h>
++#include <asm/cpufeature.h>
++#include <asm/fpsimd.h>
++#include "lz4p_internal.h"
++
++static bool lz4p_can_use_neon(void)
++{
++	/* Avoid nesting kernel FP state, including in softirq context. */
++	return in_task() && may_use_simd() && system_supports_fpsimd() &&
++	       !test_thread_flag(TIF_KERNEL_FPSTATE);
++}
++
++int LZ4P_compress_fast(const void *source, void *dest, int inputSize,
++		       int maxOutputSize, int acceleration, void *wrkmem)
++{
++	struct lz4_hash_entry_t *table = wrkmem;
++	const u8 *src = source;
++	u8 *dst = dest;
++	int i;
++
++	if (!wrkmem || (unsigned int)inputSize > LZ4_MAX_INPUT_SIZE || maxOutputSize <= 0)
++		return 0;
++
++	if (inputSize == SZ_4K && maxOutputSize >= LZ4_COMPRESSBOUND(SZ_4K) &&
++	    acceleration == 1 && lz4p_can_use_neon()) {
++		BUILD_BUG_ON(LZ4P_MEM_COMPRESS < LZ4_COMPRESS_HASH_ENTRIES * sizeof(*table));
++		for (i = 0; i < LZ4_COMPRESS_HASH_ENTRIES; i++) {
++			table[i].offset = 0x80000000U;
++			table[i].word = 0;
++		}
++
++		kernel_neon_begin();
++		_lz4_encode_2gb(&dst, maxOutputSize, &src, source, SZ_4K, table, 0);
++		kernel_neon_end();
++		if (src == (const u8 *)source + SZ_4K && dst > (u8 *)dest &&
++		    dst <= (u8 *)dest + maxOutputSize)
++			return dst - (u8 *)dest;
++	}
++
++	/* ACK resets the workspace before starting a new independent block. */
++	return LZ4_compress_fast(source, dest, inputSize, maxOutputSize,
++				 acceleration, wrkmem);
++}
++
++int LZ4P_compress_default(const void *source, void *dest, int inputSize,
++			  int maxOutputSize, void *wrkmem)
++{
++	return LZ4P_compress_fast(source, dest, inputSize, maxOutputSize, 1, wrkmem);
++}
+diff --git a/lib/lz4p/lz4p_constants.h b/lib/lz4p/lz4p_constants.h
+new file mode 100644
+index 000000000..c00542c80
+--- /dev/null
++++ b/lib/lz4p/lz4p_constants.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Copyright (C) 2024, X-Ring technologies Inc., All rights reserved.
++ */
++#ifndef __LZ4P_CONSTANTS_H__
++#define __LZ4P_CONSTANTS_H__
++
++/* Tunables */
++#define LZ4_COMPRESS_HASH_BITS 10
++#define LZ4_COMPRESS_HASH_ENTRIES (1 << LZ4_COMPRESS_HASH_BITS)
++#define LZ4_COMPRESS_HASH_MULTIPLY 2654435761U
++#define LZ4_COMPRESS_HASH_SHIFT (32 - LZ4_COMPRESS_HASH_BITS)
++
++/* Safety margins for superscalar AArch64 NEON assembly loops */
++#define LZ4_GOFAST_SAFETY_MARGIN 128
++
++#endif /* __LZ4P_CONSTANTS_H__ */
+diff --git a/lib/lz4p/lz4p_encode.S b/lib/lz4p/lz4p_encode.S
+new file mode 100644
+index 000000000..1c3fa7b04
+--- /dev/null
++++ b/lib/lz4p/lz4p_encode.S
+@@ -0,0 +1,379 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Copyright (C) 2024, X-Ring technologies Inc., All rights reserved.
++ */
++
++#include <linux/linkage.h>
++#include <asm/assembler.h>
++
++#include "lz4p_constants.h"
++
++/* void lz4_encode_2gb(uint8_t ** dst_ptr,
++                       size_t dst_size,
++                       const uint8_t ** src_ptr,
++                       const uint8_t * src_begin,
++                       size_t src_size,
++                       lz4_hash_entry_t hash_table[LZ4_COMPRESS_HASH_ENTRIES],
++                       int skip_final_literals)                               */
++
++
++#define dst_ptr             x0
++#define dst_size            x1
++#define src_ptr             x2
++#define src_begin           x3
++#define src_size            x4
++#define hash_table          x5
++#define skip_final_literals x6
++
++.text
++.p2align 4
++SYM_FUNC_START(_lz4_encode_2gb)
++    // establish PCS frame (SYM_FUNC_START emits bti c)
++    stp     x29, x30, [sp, #-16]!
++    mov     x29, sp
++
++    stp x19, x20, [sp, #-16]!
++    stp x21, x22, [sp, #-16]!
++    stp x23, x24, [sp, #-16]!
++    stp x25, x26, [sp, #-16]!
++    stp x27, x28, [sp, #-16]!
++
++    // constant registers
++    adr x7, L_constant
++    ldr w28, [x7, #4]                        // x28 = 0x80808081 (magic number to cmopute 1/255)
++    ldr w7, [x7]                             //  x7 = LZ4_COMPRESS_HASH_MULTIPLY
++    mov x27, #-1                             // x27 = 0xffffffffffffffff
++    dup v1.4s, w27                           //  q1 = {0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff}
++
++
++    //  x9 - is current dst
++    // x10 - dst_end - safety_margin
++    ldr x9, [x0]                             // dst
++    add x10, x9, x1                          // dst_end
++    sub x10, x10, #LZ4_GOFAST_SAFETY_MARGIN  // dst_end - safety_margin
++    cmp x10, x9                              // if dst_size < safety_margin abort
++    b.lt L_done
++
++    // x11 - is current src
++    // x12 - is src_end - safety margin
++    ldr x11, [x2]                            // src
++    add x12, x11, x4                         // src_end
++    sub x12, x12, #LZ4_GOFAST_SAFETY_MARGIN  // src_end - safety_margin
++    cmp x12, x11                             // if src_size < safety_margin skip to trailing_literals
++    b.lt L_trailing_literals
++
++    // this block search for the next available match
++    // set match_begin to current src (which is also where last match ended)
++L_search_next_available_match:
++    mov x13, x11                            // match_begin   = src
++    sub x14, x13, x3                        // match_postion = match_begin - src_begin
++
++    // compute hash value for the next 5 "quads"
++    // hash distance need to be 0 < D < 0x10000
++
++L_hash_match:
++    ldr x15, [x13]                          // match_first_4_bytes
++    umull x20, w7, w15                      // match_bytes * LZ4_COMPRESS_HASH_MULTIPLY
++    lsr w20, w20, #LZ4_COMPRESS_HASH_SHIFT  // use LZ4_COMPRESS_HASH_BITS MSbits as index
++    add x20, x5, x20, lsl #3                // hash_table_entry ptr (hash + 8*index)
++
++    ldp w19, w22, [x20]                     //  read entry values (w19 - pos, w22 - 4 bytes at pos)
++    stp w14, w15, [x20]                     // write entry values (w14 - current pos, w15 - current 4 bytes)
++
++    add x26, x14, #1                        // next_match pos
++    lsr x25, x15, #8                        // next_match_first_4_bytes
++    umull x21, w7, w25                      // match_bytes * LZ4_COMPRESS_HASH_MULTIPLY
++    lsr w21, w21, #LZ4_COMPRESS_HASH_SHIFT  // use LZ4_COMPRESS_HASH_BITS MSbits as index
++    add x21, x5, x21, lsl #3                // hash_table_entry ptr (hash + 8*index)
++
++    ldp w23, w24, [x21]                     //  read entry values (w23 - pos, w24 - 4 bytes at pos)
++    stp w26, w25, [x21]                     // write entry values (w26 - next pos, w25 - next 4 bytes)
++
++    cmp w15, w22
++    b.ne L_try_next_match_0                 // compare the 4 bytes to see if there is a match
++    sub w19, w14, w19                       // x19 - match_dist (current_pos - match_pos)
++    cmp w19, #0x10000
++    ccmp w19, #0, #0xf, lo
++    b.eq L_try_next_match_0                 // verify the 0 < dist < 0x10000
++    b L_found_valid_match
++
++L_try_next_match_0:
++    add x13, x13, #1
++    add x14, x14, #1
++
++    add x26, x14, #1                        // next_match pos
++    lsr x15, x15, #16                       // next_match_first_4_bytes
++    umull x20, w7, w15                      // match_bytes * LZ4_COMPRESS_HASH_MULTIPLY
++    lsr w20, w20, #LZ4_COMPRESS_HASH_SHIFT  // use LZ4_COMPRESS_HASH_BITS MSbits as index
++    add x20, x5, x20, lsl #3                // hash_table_entry ptr (hash + 8*index)
++
++    ldp w21, w22, [x20]                     //  read entry values (w19 - pos, w22 - 4 bytes at pos)
++    stp w26, w15, [x20]                     // write entry values (w14 - current pos, w15 - current 4 bytes)
++
++    cmp w25, w24
++    b.ne L_try_next_match_1                 // compare the 4 bytes to see if there is a match
++    sub w19, w14, w23                       // x19 - match_dist (current_pos - match_pos)
++    cmp w19, #0x10000
++    ccmp w19, #0, #0xf, lo
++    b.eq L_try_next_match_1                 // verify the 0 < dist < 0x10000
++    b L_found_valid_match
++
++L_try_next_match_1:
++    add x13, x13, #1
++    add x14, x14, #1
++
++    add x26, x14, #1                        // next_match pos
++    lsr x25, x15, #8                        // next_match_first_4_bytes
++    umull x20, w7, w25                      // match_bytes * LZ4_COMPRESS_HASH_MULTIPLY
++    lsr w20, w20, #LZ4_COMPRESS_HASH_SHIFT  // use LZ4_COMPRESS_HASH_BITS MSbits as index
++    add x20, x5, x20, lsl #3                // hash_table_entry ptr (hash + 8*index)
++
++    ldp w23, w24, [x20]                     //  read entry values (w23 - pos, w24 - 4 bytes at pos)
++    stp w26, w25, [x20]                     // write entry values (w26 - next pos, w25 - next 4 bytes)
++
++    cmp w15, w22
++    b.ne L_try_next_match_2                 // compare the 4 bytes to see if there is a match
++    sub w19, w14, w21                       // x19 - match_dist (current_pos - match_pos)
++    cmp w19, #0x10000
++    ccmp w19, #0, #0xf, lo
++    b.eq L_try_next_match_2                 // verify the 0 < dist < 0x10000
++    b L_found_valid_match
++
++L_try_next_match_2:
++    add x13, x13, #1
++    add x14, x14, #1
++
++    add x26, x14, #1                        // next_match pos
++    lsr x15, x15, #16                       // next_match_first_4_bytes
++    umull x20, w7, w15                      // match_bytes * LZ4_COMPRESS_HASH_MULTIPLY
++    lsr w20, w20, #LZ4_COMPRESS_HASH_SHIFT  // use LZ4_COMPRESS_HASH_BITS MSbits as index
++    add x20, x5, x20, lsl #3                // hash_table_entry ptr (hash + 8*index)
++
++    ldp w21, w22, [x20]                     //  read entry values (w19 - pos, w22 - 4 bytes at pos)
++    stp w26, w15, [x20]                     // write entry values (w14 - current pos, w15 - current 4 bytes)
++
++    cmp w25, w24
++    b.ne L_try_next_match_3                 // compare the 4 bytes to see if there is a match
++    sub w19, w14, w23                       // x19 - match_dist (current_pos - match_pos)
++    cmp w19, #0x10000
++    ccmp w19, #0, #0xf, lo
++    b.eq L_try_next_match_3                 // verify the 0 < dist < 0x10000
++    b L_found_valid_match
++
++L_try_next_match_3:
++    add x13, x13, #1
++    add x14, x14, #1
++
++    cmp w15, w22
++    b.ne L_try_next_matchs                 // compare the 4 bytes to see if there is a match
++    sub w19, w14, w21                       // x19 - match_dist (current_pos - match_pos)
++    cmp w19, #0x10000
++    ccmp w19, #0, #0xf, lo
++    b.eq L_try_next_matchs                 // verify the 0 < dist < 0x10000
++    b L_found_valid_match
++
++    // this block exapnd the valid match as much as possible
++    // first it try to expand the match forward
++    // next  it try to expand the match backword
++L_found_valid_match:
++    add x20, x13, #4                        // match_end = match_begin+4 (already confirmd the first 4 bytes)
++    sub x21, x20, x19                       //   ref_end = match_end - dist
++L_found_valid_match_expand_forward_loop:
++    ldr x22, [x20], #8                      // load match_current_8_bytes (safe to load becasue of safety margin)
++    ldr x23, [x21], #8                      // load   ref_current_8_bytes
++    cmp x22, x23
++    b.ne L_found_valid_match_expand_forward_partial
++    cmp x20, x12                            // check if match_end reached src_end
++    b.lo L_found_valid_match_expand_forward_loop
++    b L_found_valid_match_expand_backward
++L_found_valid_match_expand_forward_partial:
++    sub  x20, x20, #8                       // revert match_end by 8 and compute actual match of current 8 bytes
++    eor  x22, x22, x23                      // compare the bits using xor
++    rbit x22, x22                           // revert the bits to use clz (the none equivalent bytes would have at least 1 set bit)
++    clz  x22, x22                           // after the revrse for every equal prefix byte clz would count 8
++    add  x20, x20, x22, lsr #3              // add the actual number of matching bytes is (clz result)>>3
++L_found_valid_match_expand_backward:
++    sub  x15, x13, x19                      // ref_begin = match_begin - dist
++L_found_valid_match_expand_backward_loop:
++    cmp  x13, x11                           // check if match_begin reached src (previous match end)
++    ccmp x15, x3, #0xd, gt                  // check if   ref_begin reached src_begin
++    b.le L_found_valid_match_emit_match
++    ldrb w22, [x13, #-1]!                   // load match_current_8_bytes (safe to load becasue of safety margin)
++    ldrb w23, [x15, #-1]!                   // load   ref_current_8_bytes
++    cmp w22, w23
++    b.eq L_found_valid_match_expand_backward_loop
++    add x13, x13, #1                        // revert x13, last compare didn't match
++
++    // this block write the match into dst
++    // it write the ML token [extra L tokens] [literals] <2byte dist> [extar M tokens]
++    // it update src & dst positions and progress to L_search_next_available_match
++L_found_valid_match_emit_match:
++    sub  x21, x20, x13                       // match_length - match_end - match_begin
++    sub  x21, x21, #4                        // match_length - 4 (first 4 bytes are guaranteed)
++    sub  x22, x13, x11                       // literals_length = match_begin - src    // compute
++    sub  x26, x10, x9                        // dst_remaining_space = dst_end - dst
++    subs x26, x26, x22                       // dst_remaining_space -= literals_length
++    b.lo L_done                              // exit if literals exceed remaining space
++    subs x26, x26, #3                        // dst_remaining_space -= 2_dist_bytes + L/M_token
++    b.lo L_done                              // exit if dst isn't sufficent
++
++    and x23, x21, #0xf                       // store M 4 LSbits
++    add x23, x23, x22, lsl #4                // add L 4 LSbits
++    add x15, x9, #1                          // tmp_dst = dst + 1
++    cmp x22, #15                             // if L >= 15 need to write more L tokens
++    b.lo L_found_valid_match_copy_literals
++    orr x23, x23, #0xf0                      // update L/M token to be 0xfM
++    sub x24, x22, #15                        // reduce 15 from number_of_literals
++    subs x26, x26, #1                        // check if there is space for the extra L token
++    b.lo L_done
++    cmp x24, #255                            // check if need to compute number of 255 tokens
++    b.lo L_found_valid_match_skip_L_255_tokens
++    umull x25, w24, w28                      // x25 - (literals_to_token * 1_DIV_255_magic_number)
++    lsr   x25, x25, #39                      // x25 - number_of_255_tokens = (literals_to_token * 1_DIV_255_magic_number)>>39
++    subs  x26, x26, x25                      // check if there is sufficent space for the 255_tokens
++    b.lo L_done
++    mov x13, #255
++    umsubl x24, w25, w13, x24                // x24 - value_of_remainder_token = literals_to_token - (number_of_255_tokens*255)
++L_found_valid_match_L_255_tokens_loop:
++    str q1, [x15], #16                       // store 16 255 tokens into dst_tmp. safe to store because dst has safety_margin
++    subs x25, x25, #16                       // check if there are any 255 token left after current 16
++    b.hi L_found_valid_match_L_255_tokens_loop
++    add x15, x15, x25                        // revert tmp_dst if written too many 255 tokens.
++L_found_valid_match_skip_L_255_tokens:
++    strb w24, [x15], #1                      // write last L token
++L_found_valid_match_copy_literals:
++    ldr q0, [x11], #16                       // load  current 16 literals. (safe becasue src_end has safety margin)
++    str q0, [x15], #16                       // store current 16 literals. (safe becasue dst_end has safety margin)
++    subs x22, x22, #16
++    b.gt L_found_valid_match_copy_literals
++    add x15, x15, x22                        // revert tmp_dst if written too many literals
++    strh w19, [x15], #2                      // store dist bytes
++    cmp x21, #15                             // if M >= 15 need to write more M tokens
++    b.lo L_found_valid_match_finish_writing_match
++    orr x23, x23, #0xf                       // update L/M token to be 0xLf
++    sub x24, x21, #15                        // reduce 15 from match_length
++    subs x26, x26, #1                        // check if there is space for the extra M token
++    b.lo L_done
++    cmp x24, #255                            // check if need to compute number of 255 tokens
++    b.lo L_found_valid_match_skip_M_255_tokens
++    umull x25, w24, w28                      // x25 - (match_length * 1_DIV_255_magic_number)
++    lsr   x25, x25, #39                      // x25 - number_of_255_tokens = (match_length * 1_DIV_255_magic_number)>>39
++    subs  x26, x26, x25                      // check if there is sufficent space for the 255_tokens
++    b.lo L_done
++    mov x13, #255
++    umsubl x24, w25, w13, x24                // x24 - value_of_remainder_token = literals_to_token - (match_length*255)
++L_found_valid_match_M_255_tokens_loop:
++    str q1, [x15], #16                       // store 16 255 tokens into dst_tmp. safe to store because dst has safety_margin
++    subs x25, x25, #16                       // check if there are any 255 token left after current 16
++    b.hi L_found_valid_match_M_255_tokens_loop
++    add x15, x15, x25                        // revert tmp_dst if written too many 255 tokens.
++L_found_valid_match_skip_M_255_tokens:
++    strb w24, [x15], #1                      // write last M token
++L_found_valid_match_finish_writing_match:
++    strb w23, [x9]                           // store first token of match in dst
++    mov  x9, x15                             // update dst to last postion written
++    mov x11, x20                             // update src to match_end (last byte that was encoded)
++    cmp x11, x12                             // check if src reached src_end
++    ccmp x9, x10, #9, lt                     // check if dst reached dst_end
++    b.ge L_trailing_literals
++    b L_search_next_available_match
++    // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
++    // attempted to hash three quad values from the end of each emited match
++    // this eneded up being slower and less compression (???)
++    // this block set match_begin and pos for next hash search and
++    // compute the hash values for the last 3 bytes of currently emited match
++    // only need to comute these hash becasue other "quads" were hashed when the original
++    // data was read.
++
++L_try_next_matchs:
++    add x13, x13, #1                         // move to next match
++    add x14, x14, #1                         // update next match pos
++    cmp x13, x12                             // check match_begin didn't reach src_end
++    b.lo L_hash_match
++
++L_trailing_literals:
++    // unless skip_final_literals is set
++    // write the trailing bytes as literals
++    // traliing bytes include the whole src (with the safty margin)
++    // need to verify whole dst (withthe safty margin) has sufficent space
++
++    tst x6, x6
++    b.ne L_done                              // if skip_final_literals is set skip writing them
++
++    add  x12, x12, #LZ4_GOFAST_SAFETY_MARGIN // add safety_margin
++    subs x13, x12, x11                       // remaining_src
++    b.eq L_done                              // finish if there are 0 trailing literals
++
++    add x10, x10, #LZ4_GOFAST_SAFETY_MARGIN  // add safety_margin
++    sub x14, x10, x9                         // remaining dst (dst_end - dst)
++    sub x14, x14, #1                         // 1 byte is needed at least to write literals token
++    subs x14, x14, x13                       // finish if dst can't contain all remaining literals + 1 literals token
++    b.le L_done                              // (need to verify that it has room for literals tokens
++
++    cmp  x13, #15
++    b.lt L_trailing_literals_store_less_than_15_literals
++    subs x14, x14, #1                        // 1-extra byte is needed for literals tokens
++    b.mi L_done
++    mov w15, #0xf0
++    strb w15, [x9], #1                       // write literals first token (Important !!! if 255 tokens exist but dst isn't sufficent need to revert dst by 1)
++    sub  x15, x13, #15
++    cmp  x15, #255
++    b.lo L_trailing_literals_no_255_tokens
++    umull x19, w15, w28                      // x19 - (literals_to_token * 1_DIV_255_magic_number)
++    lsr   x19, x19, #39                      // x19 - number_of_255_tokens = (literals_to_token * 1_DIV_255_magic_number)>>39
++    subs  x14, x14, x19
++    b.mi L_revert_x9_and_done
++    mov x26, #255
++    umsubl x15, w26, w19, x15                // x15 - value_of_remainder_token = literals_to_token - (number_of_255_tokens*255)
++L_tariling_literals_write_16_255_tokens:
++    str q1, [x9], #16                        // store 16 255 tokens each iteration (this is safe becasue there is space for 15 or more literals + remainder token)
++    subs x19, x19, #16
++    b.gt L_tariling_literals_write_16_255_tokens
++    add x9, x9, x19                          // fixes dst to actual number of tokens (x19 might not be a mulitple of 16)
++L_trailing_literals_no_255_tokens:
++    strb w15, [x9], #1                       // store remainder_token
++    lsr  x14, x13, #4                        // check if there are more than 16 literals left to be written
++    tst  x14, x14
++    b.eq L_trailing_literals_copy_less_than_16_literals
++L_trailing_literals_copy_16_literals:
++    ldr q0, [x11], #16                       // load current_16_literals
++    str q0, [ x9], #16                       // *dst16++ = current_16_literals
++    subs x14, x14, #1
++    b.gt L_trailing_literals_copy_16_literals
++    cmp x11, x12
++    b.lo L_trailing_literals_copy_less_than_16_literals
++    b L_done
++
++L_trailing_literals_store_less_than_15_literals:
++    lsl x14, x13, #4                         // literals_only_token is 0xL0 (where L is 4 bits)
++    strb w14, [x9], #1                       // *dst++ = literals_only_token
++L_trailing_literals_copy_less_than_16_literals:
++    ldrb w13, [x11], #1                      // load current_literal
++    strb w13, [ x9], #1                      // *dst++ = current_literal
++    cmp x11, x12
++    b.lo L_trailing_literals_copy_less_than_16_literals
++
++    // this block upadte dst & src pointers and remove frame
++L_done:
++    str  x9, [x0]
++    str x11, [x2]
++
++    ldp x27, x28, [sp], #16
++    ldp x25, x26, [sp], #16
++    ldp x23, x24, [sp], #16
++    ldp x21, x22, [sp], #16
++    ldp x19, x20, [sp], #16
++
++    // clear frame
++    ldp     x29, x30, [sp], #16
++    ret
++
++L_revert_x9_and_done:
++    sub x9, x9, #1
++    b L_done
++SYM_FUNC_END(_lz4_encode_2gb)
++
++.p2align 2
++L_constant:
++.long LZ4_COMPRESS_HASH_MULTIPLY
++.long 0x80808081
+diff --git a/lib/lz4p/lz4p_internal.h b/lib/lz4p/lz4p_internal.h
+new file mode 100644
+index 000000000..da0891798
+--- /dev/null
++++ b/lib/lz4p/lz4p_internal.h
+@@ -0,0 +1,31 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Internal declarations for XRing ARM64 LZ4P compressor/decompressor.
++ */
++#ifndef __LZ4P_INTERNAL_H__
++#define __LZ4P_INTERNAL_H__
++
++#include <linux/linkage.h>
++#include <linux/types.h>
++#include "lz4p_constants.h"
++
++struct lz4_hash_entry_t {
++	uint32_t offset;
++	uint32_t word;
++};
++
++#ifdef CONFIG_ARM64
++#include <asm/neon.h>
++#include <asm/simd.h>
++
++asmlinkage void _lz4_encode_2gb(uint8_t **dst_ptr,
++				size_t dst_size,
++				const uint8_t **src_ptr,
++				const uint8_t *src_begin,
++				size_t src_size,
++				struct lz4_hash_entry_t *hash_table,
++				int skip_final_literals);
++
++#endif
++
++#endif /* __LZ4P_INTERNAL_H__ */
+diff --git a/mm/Kconfig b/mm/Kconfig
+index 88d7abaa2..262c252df 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -1376,6 +1376,16 @@ config NUMA_EMU
+ 	  into virtual nodes when booted with "numa=fake=N", where N is the
+ 	  number of nodes. This is only useful for debugging.
+ 
++config PT_RECLAIM
++	bool "Reclaim empty PTE tables on MADV_DONTNEED"
++	depends on ARM64 && ARM64_4K_PAGES && MMU && SMP && ADVISE_SYSCALLS
++	depends on TRANSPARENT_HUGEPAGE && MMU_GATHER_RCU_TABLE_FREE
++	help
++	  Reclaim empty PTE tables after discarding full PMD ranges in a
++	  single private anonymous mapping. Limit each operation to 64 MiB
++	  and skip contended address spaces and mappings registered with
++	  userfaultfd. Each table frees one page after an RCU grace period.
++
+ source "mm/damon/Kconfig"
+ 
+ endmenu
+diff --git a/mm/cma.c b/mm/cma.c
+index 26e47f090..b13311ff1 100644
+--- a/mm/cma.c
++++ b/mm/cma.c
+@@ -446,6 +446,7 @@ struct page *__cma_alloc(struct cma *cma, unsigned long count,
+ 	int num_attempts = 0;
+ 	int max_retries = 5;
+ 	bool bypass = false;
++	u64 stime = 0;
+ 
+ 	if (WARN_ON_ONCE((gfp & GFP_KERNEL) == 0 ||
+ 		(gfp & ~(GFP_KERNEL|__GFP_NOWARN|__GFP_NORETRY)) != 0))
+@@ -478,6 +479,7 @@ struct page *__cma_alloc(struct cma *cma, unsigned long count,
+ 		return page;
+ 
+ 	trace_android_vh_cma_alloc_retry(cma->name, &max_retries);
++	trace_android_vh_cma_alloc_lat_start(&stime);
+ 	for (;;) {
+ 		spin_lock_irq(&cma->lock);
+ 		bitmap_no = bitmap_find_next_zero_area_off(cma->bitmap,
+@@ -569,6 +571,7 @@ struct page *__cma_alloc(struct cma *cma, unsigned long count,
+ 	trace_cma_alloc_finish(name, pfn, page, count, align, ret);
+ 	trace_android_vh_cma_alloc_finish(cma);
+ 	trace_android_vh_cma_alloc_end(cma, pfn, page, count, align, ret);
++	trace_android_vh_cma_alloc_lat_end(stime, count);
+ 
+ 	if (page) {
+ 		count_vm_event(CMA_ALLOC_SUCCESS);
+diff --git a/mm/madvise.c b/mm/madvise.c
+index eadf0d0a4..ba135cfba 100644
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -14,6 +14,7 @@
+ #include <linux/page-isolation.h>
+ #include <linux/pgsize_migration.h>
+ #include <linux/page_idle.h>
++#include <linux/page_table_check.h>
+ #include <linux/userfaultfd_k.h>
+ #include <linux/hugetlb.h>
+ #include <linux/falloc.h>
+@@ -21,6 +22,8 @@
+ #include <linux/sched.h>
+ #include <linux/sched/mm.h>
+ #include <linux/mm_inline.h>
++#include <linux/rmap.h>
++#include <linux/sizes.h>
+ #include <linux/string.h>
+ #include <linux/uio.h>
+ #include <linux/ksm.h>
+@@ -1482,6 +1485,121 @@ static bool process_madvise_behavior_valid(int behavior)
+ 	}
+ }
+ 
++#ifdef CONFIG_PT_RECLAIM
++/* Mirror mmap_write_lock_killable() with a nonblocking acquisition. */
++static bool madvise_mmap_write_trylock(struct mm_struct *mm)
++{
++	bool locked;
++
++	__mmap_lock_trace_start_locking(mm, true);
++	locked = down_write_trylock(&mm->mmap_lock);
++	if (locked)
++		mm_lock_seqcount_begin(mm);
++	__mmap_lock_trace_acquire_returned(mm, true, locked);
++	return locked;
++}
++
++/*
++ * UFFDIO_MOVE assumes even an unregistered source keeps its PTE table
++ * while locked. Exclude both mmap readers and per-VMA readers here.
++ */
++static struct vm_area_struct *madvise_trylock_reclaim(struct mm_struct *mm,
++						      unsigned long start,
++						      unsigned long end)
++{
++	struct vm_area_struct *vma;
++
++	/* Bound the extra work under the mmap write lock to 32 tables. */
++	if (mm != current->mm || end <= start || end - start < PMD_SIZE ||
++	    end - start > SZ_64M ||
++	    ALIGN(start, PMD_SIZE) >= ALIGN_DOWN(end, PMD_SIZE))
++		return NULL;
++	if (!madvise_mmap_write_trylock(mm))
++		return NULL;
++
++	vma = vma_lookup(mm, start);
++	if (!vma || end > vma->vm_end || !vma_is_anonymous(vma) ||
++	    vma->vm_file || userfaultfd_armed(vma) ||
++	    (vma->vm_flags & (VM_SHARED | VM_SPECIAL | VM_LOCKED | VM_HUGETLB))) {
++		mmap_write_unlock(mm);
++		return NULL;
++	}
++
++	vma_start_write(vma);
++	return vma;
++}
++
++static void madvise_reclaim_pte(struct vm_area_struct *vma,
++				unsigned long addr, pmd_t *pmd)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	struct mmu_notifier_range range;
++	spinlock_t *pml, *ptl;
++	pte_t *base;
++	pmd_t old;
++	bool detached = false;
++	int i;
++
++	/* Serialize against reverse mappings as in anonymous THP collapse. */
++	if (vma->anon_vma && !anon_vma_trylock_write(vma->anon_vma))
++		return;
++	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm,
++				addr, addr + PMD_SIZE);
++	mmu_notifier_invalidate_range_start(&range);
++	pml = pmd_lock(mm, pmd);
++	base = pte_offset_map_rw_nolock(mm, pmd, addr, &old, &ptl);
++	if (!base) {
++		spin_unlock(pml);
++		goto end;
++	}
++	if (ptl != pml)
++		spin_lock_nested(ptl, SINGLE_DEPTH_NESTING);
++
++	/* Guard markers and swap entries must keep the table alive. */
++	for (i = 0; i < PTRS_PER_PTE; i++)
++		if (!pte_none(ptep_get(base + i)))
++			break;
++
++	if (i == PTRS_PER_PTE) {
++		old = pmdp_collapse_flush(vma, addr, pmd);
++		pmdp_get_lockless_sync();
++		detached = true;
++	}
++	pte_unmap_unlock(base, ptl);
++	if (ptl != pml)
++		spin_unlock(pml);
++end:
++	mmu_notifier_invalidate_range_end(&range);
++	if (vma->anon_vma)
++		anon_vma_unlock_write(vma->anon_vma);
++	if (detached) {
++		mm_dec_nr_ptes(mm);
++		page_table_check_pte_clear_range(mm, addr, old);
++		pte_free_defer(mm, pmd_pgtable(old));
++	}
++}
++
++static void madvise_reclaim_tables(struct vm_area_struct *vma,
++				   unsigned long start, unsigned long end)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	unsigned long addr;
++
++	mmap_assert_write_locked(mm);
++	end = ALIGN_DOWN(end, PMD_SIZE);
++	for (addr = ALIGN(start, PMD_SIZE); addr < end; addr += PMD_SIZE) {
++		pmd_t *pmd;
++
++		if (mmap_lock_is_contended(mm))
++			break;
++		pmd = mm_find_pmd(mm, addr);
++		if (pmd && !pmd_none(pmdp_get_lockless(pmd)))
++			madvise_reclaim_pte(vma, addr, pmd);
++		cond_resched();
++	}
++}
++#endif
++
+ /*
+  * Try to acquire a VMA read lock if possible.
+  *
+@@ -1542,6 +1660,20 @@ int madvise_walk_vmas(struct mm_struct *mm, unsigned long start,
+ 	int unmapped_error = 0;
+ 	int error;
+ 
++#ifdef CONFIG_PT_RECLAIM
++	if (madv_behavior && madv_behavior->lock_mode == MADVISE_VMA_READ_LOCK &&
++	    madv_behavior->behavior == MADV_DONTNEED) {
++		vma = madvise_trylock_reclaim(mm, start, end);
++		if (vma) {
++			madv_behavior->lock_mode = MADVISE_MMAP_WRITE_LOCK;
++			prev = vma;
++			error = visit(vma, &prev, start, end, arg);
++			if (!error)
++				madvise_reclaim_tables(vma, start, end);
++			return error;
++		}
++	}
++#endif
+ 	/*
+ 	 * If VMA read lock is supported, apply madvise to a single VMA
+ 	 * tentatively, avoiding walking VMAs.
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 691898e78..3da165f4e 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -4433,8 +4433,10 @@ __alloc_pages_direct_reclaim(gfp_t gfp_mask, unsigned int order,
+ 	unsigned long pflags;
+ 	bool drained = false;
+ 	bool skip_pcp_drain = false;
++	u64 stime = 0;
+ 
+ 	trace_android_vh_mm_direct_reclaim_enter(order);
++	trace_android_vh_mm_direct_reclaim_start(&stime);
+ 	psi_memstall_enter(&pflags);
+ 	*did_some_progress = __perform_reclaim(gfp_mask, order, ac);
+ 	if (unlikely(!(*did_some_progress)))
+@@ -4461,6 +4463,7 @@ __alloc_pages_direct_reclaim(gfp_t gfp_mask, unsigned int order,
+ out:
+ 	psi_memstall_leave(&pflags);
+ 	trace_android_vh_mm_direct_reclaim_exit(*did_some_progress, retry_times);
++	trace_android_vh_mm_direct_reclaim_end(order, stime);
+ 	return page;
+ }
+ 
+diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
+index 648007afc..ede7bdf31 100644
+--- a/rust/bindings/bindings_helper.h
++++ b/rust/bindings/bindings_helper.h
+@@ -38,6 +38,8 @@
+ #include <linux/tracepoint.h>
+ #include <linux/wait.h>
+ #include <linux/workqueue.h>
++#include <net/genetlink.h>
++#include <net/netlink.h>
+ #include <trace/events/rust_sample.h>
+ #include <uapi/linux/falloc.h>
+ #include <uapi/linux/sched/types.h>
+@@ -45,6 +47,7 @@
+ /* `bindgen` gets confused at certain things. */
+ const size_t RUST_CONST_HELPER_ARCH_SLAB_MINALIGN = ARCH_SLAB_MINALIGN;
+ const size_t RUST_CONST_HELPER_PAGE_SIZE = PAGE_SIZE;
++const size_t RUST_CONST_HELPER_GENLMSG_DEFAULT_SIZE = GENLMSG_DEFAULT_SIZE;
+ const gfp_t RUST_CONST_HELPER_GFP_ATOMIC = GFP_ATOMIC;
+ const gfp_t RUST_CONST_HELPER_GFP_KERNEL = GFP_KERNEL;
+ const gfp_t RUST_CONST_HELPER_GFP_KERNEL_ACCOUNT = GFP_KERNEL_ACCOUNT;
+diff --git a/rust/helpers/helpers.c b/rust/helpers/helpers.c
+index 7ea3655b7..7e5b21445 100644
+--- a/rust/helpers/helpers.c
++++ b/rust/helpers/helpers.c
+@@ -53,6 +53,7 @@
+ #include "mm.c"
+ #include "mman.c"
+ #include "mutex.c"
++#include "net/genetlink.c"
+ #include "page.c"
+ #include "pid_namespace.c"
+ #include "poll.c"
+diff --git a/rust/helpers/net/genetlink.c b/rust/helpers/net/genetlink.c
+new file mode 100644
+index 000000000..3530b69f6
+--- /dev/null
++++ b/rust/helpers/net/genetlink.c
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: GPL-2.0
++
++/*
++ * Copyright (C) 2026 Google LLC.
++ */
++
++#include <net/genetlink.h>
++
++#ifdef CONFIG_NET
++
++__rust_helper struct sk_buff *rust_helper_genlmsg_new(size_t payload, gfp_t flags)
++{
++	return genlmsg_new(payload, flags);
++}
++
++__rust_helper
++int rust_helper_genlmsg_multicast(const struct genl_family *family,
++				  struct sk_buff *skb, u32 portid,
++				  unsigned int group, gfp_t flags)
++{
++	return genlmsg_multicast(family, skb, portid, group, flags);
++}
++
++__rust_helper void rust_helper_genlmsg_cancel(struct sk_buff *skb, void *hdr)
++{
++	genlmsg_cancel(skb, hdr);
++}
++
++__rust_helper void rust_helper_genlmsg_end(struct sk_buff *skb, void *hdr)
++{
++	genlmsg_end(skb, hdr);
++}
++
++__rust_helper void rust_helper_nlmsg_free(struct sk_buff *skb)
++{
++	nlmsg_free(skb);
++}
++
++__rust_helper
++int rust_helper_genl_has_listeners(const struct genl_family *family,
++				   struct net *net, unsigned int group)
++{
++	return genl_has_listeners(family, net, group);
++}
++
++#endif
+diff --git a/rust/kernel/net.rs b/rust/kernel/net.rs
+index fe415cb36..da1cf9254 100644
+--- a/rust/kernel/net.rs
++++ b/rust/kernel/net.rs
+@@ -4,3 +4,4 @@
+ 
+ #[cfg(CONFIG_RUST_PHYLIB_ABSTRACTIONS)]
+ pub mod phy;
++pub mod netlink;
+diff --git a/rust/kernel/net/netlink.rs b/rust/kernel/net/netlink.rs
+new file mode 100644
+index 000000000..733c7a802
+--- /dev/null
++++ b/rust/kernel/net/netlink.rs
+@@ -0,0 +1,340 @@
++// SPDX-License-Identifier: GPL-2.0
++
++// Copyright (C) 2026 Google LLC.
++
++//! Rust support for generic netlink.
++//!
++//! Currently only supports exposing multicast groups.
++//!
++//! C header: [`include/net/genetlink.h`](srctree/include/net/genetlink.h)
++
++use crate::{
++    alloc::{self, AllocError},
++    error::to_result,
++    ffi::{c_int, c_void},
++    prelude::*,
++    types::{AsBytes, Opaque},
++    ThisModule,
++};
++
++use core::{
++    mem::ManuallyDrop,
++    ptr::NonNull, //
++};
++
++/// The default netlink message size.
++pub const GENLMSG_DEFAULT_SIZE: usize = bindings::GENLMSG_DEFAULT_SIZE;
++
++/// A wrapper around `struct sk_buff` for generic netlink messages.
++///
++/// This type is intended to be specific for buffers used with netlink only, and other usecases for
++/// `struct sk_buff` are out-of-scope for this abstraction.
++///
++/// # Invariants
++///
++/// The pointer has ownership over a valid `sk_buff`.
++pub struct NetlinkSkBuff {
++    skb: NonNull<kernel::bindings::sk_buff>,
++}
++
++impl NetlinkSkBuff {
++    /// Creates a new `NetlinkSkBuff` with the given size.
++    pub fn new(size: usize, flags: alloc::Flags) -> Result<NetlinkSkBuff, AllocError> {
++        // SAFETY: `genlmsg_new` only requires its arguments to be valid integers.
++        let skb = unsafe { bindings::genlmsg_new(size, flags.as_raw()) };
++        let skb = NonNull::new(skb).ok_or(AllocError)?;
++        Ok(NetlinkSkBuff { skb })
++    }
++
++    /// Puts a generic netlink header into the `NetlinkSkBuff`.
++    pub fn genlmsg_put(
++        self,
++        portid: u32,
++        seq: u32,
++        family: &'static Family,
++        cmd: u8,
++    ) -> Result<GenlMsg, AllocError> {
++        let skb = self.skb.as_ptr();
++        // SAFETY: The skb and family pointers are valid.
++        let hdr = unsafe { bindings::genlmsg_put(skb, portid, seq, family.as_raw(), 0, cmd) };
++        let hdr = NonNull::new(hdr).ok_or(AllocError)?;
++        Ok(GenlMsg { skb: self, hdr })
++    }
++}
++
++impl Drop for NetlinkSkBuff {
++    fn drop(&mut self) {
++        // SAFETY: We have ownership over the `sk_buff`, so we may free it.
++        unsafe { bindings::nlmsg_free(self.skb.as_ptr()) }
++    }
++}
++
++/// A generic netlink message being constructed.
++///
++/// # Invariants
++///
++/// `hdr` references the header in this netlink message.
++pub struct GenlMsg {
++    skb: NetlinkSkBuff,
++    hdr: NonNull<c_void>,
++}
++
++impl GenlMsg {
++    /// Puts an attribute into the message.
++    #[inline]
++    fn put<T>(&mut self, attrtype: c_int, value: &T) -> Result
++    where
++        T: ?Sized + AsBytes,
++    {
++        let skb = self.skb.skb.as_ptr();
++        let len = size_of_val(value);
++        let ptr = core::ptr::from_ref(value).cast::<c_void>();
++        // SAFETY: `skb` is valid by `NetlinkSkBuff` type invariants, and the provided value is
++        // readable and initialized for its `size_of` bytes.
++        to_result(unsafe { bindings::nla_put(skb, attrtype, len as c_int, ptr) })
++    }
++
++    /// Puts a `u32` attribute into the message.
++    #[inline]
++    pub fn put_u32(&mut self, attrtype: c_int, value: u32) -> Result {
++        self.put(attrtype, &value)
++    }
++
++    /// Puts a string attribute into the message.
++    #[inline]
++    pub fn put_string(&mut self, attrtype: c_int, value: &CStr) -> Result {
++        self.put(attrtype, value.as_bytes_with_nul())
++    }
++
++    /// Puts a flag attribute into the message.
++    #[inline]
++    pub fn put_flag(&mut self, attrtype: c_int) -> Result {
++        let skb = self.skb.skb.as_ptr();
++        // SAFETY: `skb` is valid by `NetlinkSkBuff` type invariants, and a null pointer is valid
++        // when the length is zero.
++        to_result(unsafe { bindings::nla_put(skb, attrtype, 0, core::ptr::null()) })
++    }
++
++    /// Sends the generic netlink message as a multicast message.
++    #[inline]
++    pub fn multicast(
++        self,
++        family: &'static Family,
++        portid: u32,
++        group: u32,
++        flags: alloc::Flags,
++    ) -> Result {
++        let me = ManuallyDrop::new(self);
++        // SAFETY: The `skb` and `family` pointers are valid. We pass ownership of the `skb` to
++        // `genlmsg_multicast` by not dropping `self`.
++        unsafe {
++            bindings::genlmsg_end(me.skb.skb.as_ptr(), me.hdr.as_ptr());
++            to_result(bindings::genlmsg_multicast(
++                family.as_raw(),
++                me.skb.skb.as_ptr(),
++                portid,
++                group,
++                flags.as_raw(),
++            ))
++        }
++    }
++}
++impl Drop for GenlMsg {
++    fn drop(&mut self) {
++        // SAFETY: The `hdr` pointer references the header of this generic netlink message.
++        unsafe { bindings::genlmsg_cancel(self.skb.skb.as_ptr(), self.hdr.as_ptr()) };
++    }
++}
++
++/// Flags for a generic netlink family.
++struct FamilyFlags {
++    /// Whether the family supports network namespaces.
++    netnsok: bool,
++    /// Whether the family supports parallel operations.
++    parallel_ops: bool,
++}
++
++impl FamilyFlags {
++    /// Converts the flags to the bitfield representation used by `genl_family`.
++    const fn into_bitfield(self) -> bindings::__BindgenBitfieldUnit<[u8; 1]> {
++        // The below shifts are verified correct by test_family_flags_bitfield() below.
++        //
++        // Although bindgen generates helpers to change bitfields based on the C headers, these
++        // helpers unfortunately can't be used in const context. Since `Family` needs to be filled
++        // out at build-time, we use this helper instead.
++        let mut bits = 0;
++        if self.netnsok {
++            bits |= 1 << 0;
++        }
++        if self.parallel_ops {
++            bits |= 1 << 1;
++        }
++        // Convert from little endian to the target's endianness.
++        bits = u8::from_le(bits);
++        // SAFETY: This bitfield is represented as an u8.
++        unsafe { core::mem::transmute::<u8, bindings::__BindgenBitfieldUnit<[u8; 1]>>(bits) }
++    }
++}
++
++/// A generic netlink family.
++#[repr(transparent)]
++pub struct Family {
++    inner: Opaque<bindings::genl_family>,
++}
++
++// SAFETY: The `Family` type is thread safe.
++unsafe impl Sync for Family {}
++
++impl Family {
++    /// Creates a new `Family` instance.
++    ///
++    /// Intended to be used from const context only. Will panic if provided with invalid arguments.
++    ///
++    /// The name must be a nul-terminated string, but it is taken as `&[u8]` so that it can be used
++    /// more conveniently with the strings generated by bindgen.
++    pub const fn const_new(
++        module: &ThisModule,
++        name: &[u8],
++        version: u32,
++        mcgrps: &'static [MulticastGroup],
++    ) -> Family {
++        let n_mcgrps = mcgrps.len() as u8;
++        if n_mcgrps as usize != mcgrps.len() {
++            panic!("too many mcgrps");
++        }
++        let mut genl_family = bindings::genl_family {
++            version,
++            _bitfield_1: FamilyFlags {
++                netnsok: true,
++                parallel_ops: true,
++            }
++            .into_bitfield(),
++            module: module.as_ptr(),
++            mcgrps: mcgrps.as_ptr().cast(),
++            n_mcgrps,
++            // SAFETY: All zeroes is safe for the `genl_family` type.
++            ..unsafe { core::mem::MaybeUninit::zeroed().assume_init() }
++        };
++        if CStr::from_bytes_with_nul(name).is_err() {
++            panic!("genl_family name not nul-terminated");
++        }
++        if genl_family.name.len() < name.len() {
++            panic!("genl_family name too long");
++        }
++        let mut i = 0;
++        while i < name.len() {
++            genl_family.name[i] = name[i];
++            i += 1;
++        }
++        Family {
++            inner: Opaque::new(genl_family),
++        }
++    }
++
++    /// Checks if there are any listeners for the given multicast group.
++    pub fn has_listeners(&self, group: u32) -> bool {
++        // SAFETY: The family and init_net pointers are valid.
++        unsafe {
++            bindings::genl_has_listeners(self.as_raw(), &raw mut bindings::init_net, group) != 0
++        }
++    }
++
++    /// Returns a raw pointer to the underlying `genl_family` structure.
++    pub fn as_raw(&self) -> *mut bindings::genl_family {
++        self.inner.get()
++    }
++}
++
++/// A generic netlink multicast group.
++#[repr(transparent)]
++pub struct MulticastGroup {
++    // No Opaque because fully immutable
++    group: bindings::genl_multicast_group,
++}
++
++// SAFETY: Pure data so thread safe.
++unsafe impl Sync for MulticastGroup {}
++
++impl MulticastGroup {
++    /// Creates a new `MulticastGroup` instance.
++    ///
++    /// Intended to be used from const context only. Will panic if provided with invalid arguments.
++    pub const fn const_new(name: &CStr) -> MulticastGroup {
++        // SAFETY: All zeroes is safe for the `genl_multicast_group` type.
++        let mut group: bindings::genl_multicast_group =
++            unsafe { core::mem::MaybeUninit::zeroed().assume_init() };
++
++        let name = name.as_bytes_with_nul();
++        if group.name.len() < name.len() {
++            panic!("genl_multicast_group name too long");
++        }
++        let mut i = 0;
++        while i < name.len() {
++            group.name[i] = name[i];
++            i += 1;
++        }
++
++        MulticastGroup { group }
++    }
++}
++
++/// A registration of a generic netlink family.
++///
++/// This type represents the registration of a [`Family`]. When an instance of this type is
++/// dropped, its respective generic netlink family will be unregistered from the system.
++///
++/// # Invariants
++///
++/// `self.family` always holds a valid reference to an initialized and registered [`Family`].
++pub struct Registration {
++    family: &'static Family,
++}
++
++impl Family {
++    /// Registers the generic netlink family with the kernel.
++    pub fn register(&'static self) -> Result<Registration> {
++        // SAFETY: `self.as_raw()` is a valid pointer to a `genl_family` struct.
++        // The `genl_family` struct is static, so it will outlive the registration.
++        to_result(unsafe { bindings::genl_register_family(self.as_raw()) })?;
++        Ok(Registration { family: self })
++    }
++}
++
++impl Drop for Registration {
++    fn drop(&mut self) {
++        // SAFETY: `self.family.as_raw()` is a valid pointer to a registered `genl_family` struct.
++        // The `Registration` struct ensures that `genl_unregister_family` is called exactly once
++        // for this family when it goes out of scope.
++        unsafe { bindings::genl_unregister_family(self.family.as_raw()) };
++    }
++}
++
++#[macros::kunit_tests(rust_netlink)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_family_flags_bitfield() {
++        for netnsok in [false, true] {
++            for parallel_ops in [false, true] {
++                let mut b_fam = bindings::genl_family {
++                    ..Default::default()
++                };
++                b_fam.set_netnsok(if netnsok { 1 } else { 0 });
++                b_fam.set_parallel_ops(if parallel_ops { 1 } else { 0 });
++
++                let c_bitfield = FamilyFlags {
++                    netnsok,
++                    parallel_ops,
++                }
++                .into_bitfield();
++
++                // SAFETY: The bit field is stored as u8.
++                let b_val: u8 = unsafe { core::mem::transmute(b_fam._bitfield_1) };
++                // SAFETY: The bit field is stored as u8.
++                let c_val: u8 = unsafe { core::mem::transmute(c_bitfield) };
++                assert_eq!(b_val, c_val);
++            }
++        }
++    }
++}
+diff --git a/rust/kernel/sync/poll.rs b/rust/kernel/sync/poll.rs
+index 5a03f293a..fc91876c6 100644
+--- a/rust/kernel/sync/poll.rs
++++ b/rust/kernel/sync/poll.rs
+@@ -5,12 +5,18 @@
+ //! Utilities for working with `struct poll_table`.
+ 
+ use crate::{
++    alloc::AllocError,
+     bindings,
+     fs::File,
+     prelude::*,
+     sync::{CondVar, LockClassKey},
++    types::Opaque, //
++};
++use core::{
++    marker::PhantomData,
++    mem::ManuallyDrop,
++    ops::Deref, //
+ };
+-use core::{marker::PhantomData, ops::Deref};
+ 
+ /// Creates a [`PollCondVar`] initialiser with the given name and a newly-created lock class.
+ #[macro_export]
+@@ -66,6 +72,7 @@ pub fn register_wait(&self, file: &File, cv: &PollCondVar) {
+ ///
+ /// [`CondVar`]: crate::sync::CondVar
+ #[pin_data(PinnedDrop)]
++#[repr(transparent)]
+ pub struct PollCondVar {
+     #[pin]
+     inner: CondVar,
+@@ -107,3 +114,66 @@ fn drop(self: Pin<&mut Self>) {
+         unsafe { bindings::synchronize_rcu() };
+     }
+ }
++
++/// A [`KBox<PollCondVar>`] that uses `kfree_rcu`.
++///
++/// [`KBox<PollCondVar>`]: PollCondVar
++pub struct PollCondVarBox {
++    inner: ManuallyDrop<Pin<KBox<PollCondVarBoxInner>>>,
++}
++
++#[pin_data]
++#[repr(C)]
++struct PollCondVarBoxInner {
++    #[pin]
++    inner: PollCondVar,
++    rcu: Opaque<bindings::callback_head>,
++}
++
++// SAFETY: PollCondVar is Send
++unsafe impl Send for PollCondVarBoxInner {}
++// SAFETY: PollCondVar is Sync
++unsafe impl Sync for PollCondVarBoxInner {}
++
++impl PollCondVarBox {
++    /// Constructs a new boxed [`PollCondVar`].
++    pub fn new(name: &'static CStr, key: &'static LockClassKey) -> Result<Self, AllocError> {
++        let b = KBox::pin_init(
++            pin_init!(PollCondVarBoxInner {
++                inner <- PollCondVar::new(name, key),
++                rcu: Opaque::uninit(),
++            }),
++            GFP_KERNEL,
++        )
++        .map_err(|_| AllocError)?;
++
++        Ok(PollCondVarBox {
++            inner: ManuallyDrop::new(b),
++        })
++    }
++}
++
++impl Deref for PollCondVarBox {
++    type Target = PollCondVar;
++    fn deref(&self) -> &PollCondVar {
++        &self.inner.inner
++    }
++}
++
++impl Drop for PollCondVarBox {
++    fn drop(&mut self) {
++        // SAFETY: ManuallyDrop::take ok because not already taken.
++        let boxed = unsafe { ManuallyDrop::take(&mut self.inner) };
++
++        // SAFETY: The code below frees the box without calling the actual destructor of the type,
++        // but it's okay because it re-implements the destructor using `kfree_rcu()` in place of
++        // `synchronize_rcu()`.
++        let ptr = KBox::into_raw(unsafe { Pin::into_inner_unchecked(boxed) });
++
++        // SAFETY: The pointer points at a valid `wait_queue_head`.
++        unsafe { bindings::__wake_up_pollfree((*ptr).inner.inner.wait_queue_head.get()) };
++
++        // SAFETY: This was allocated using `KBox::pin_init`, so it can be freed with `kvfree`.
++        unsafe { bindings::kvfree_call_rcu((*ptr).rcu.get(), ptr.cast::<ffi::c_void>()) };
++    }
++}

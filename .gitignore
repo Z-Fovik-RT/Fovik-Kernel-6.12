@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.fovik-build/
+dist/
+*.zip
+.build.lock
+

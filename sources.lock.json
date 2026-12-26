@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "source": {
+    "url": "https://android.googlesource.com/kernel/common",
+    "tag": "android16-6.12-2026-03_r1",
+    "fetch_ref": "refs/tags/android16-6.12-2026-03_r1",
+    "commit": "0f07e203bb2a92b13b96d410e74079537b9f5422"
+  },
+  "toolchains": [
+    {
+      "name": "kernel-build-scripts",
+      "path": "build/kernel",
+      "url": "https://android.googlesource.com/kernel/build",
+      "fetch_ref": "refs/heads/main-kernel-2025",
+      "commit": "49c23544dbfb75daa8adef329cb0d01b84d2a6ab"
+    },
+    {
+      "name": "clang",
+      "path": "prebuilts/clang/host/linux-x86",
+      "url": "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86",
+      "fetch_ref": "refs/heads/main-kernel-2025",
+      "commit": "77c95e8253c2c82ffd4fee92c0ad9f5ac1e8ca04"
+    },
+    {
+      "name": "build-tools",
+      "path": "prebuilts/build-tools",
+      "url": "https://android.googlesource.com/platform/prebuilts/build-tools",
+      "fetch_ref": "refs/heads/main-kernel-2025",
+      "commit": "574765b494f226284968a8d156437e4c932aad61"
+    },
+    {
+      "name": "clang-tools",
+      "path": "prebuilts/clang-tools",
+      "url": "https://android.googlesource.com/platform/prebuilts/clang-tools",
+      "fetch_ref": "refs/heads/main-kernel-2025",
+      "commit": "c03d5bc912878cdcbdc38fcb003e94116b978956"
+    },
+    {
+      "name": "kernel-build-tools",
+      "path": "prebuilts/kernel-build-tools",
+      "url": "https://android.googlesource.com/kernel/prebuilts/build-tools",
+      "fetch_ref": "refs/heads/main-kernel-2025",
+      "commit": "811c6e2938d53b3c318d7635b03931601a68c765"
+    }
+  ],
+  "rust": {
+    "name": "rust",
+    "url": "https://android.googlesource.com/platform/prebuilts/rust",
+    "fetch_ref": "refs/heads/main-kernel-2025",
+    "commit": "5c78b1e636b2bf68d46a6980437590fddca64147"
+  }
+}
